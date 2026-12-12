@@ -123,7 +123,7 @@ function passthrough(res, idleMs) {
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
 
-async function collectStream(res, { protocol, idleMs, model, signal }) {
+async function collectStream(res, { protocol, idleMs, model, signal, log = () => {} }) {
   const reader = res.body?.getReader()
   if (!reader) throw new ApiError(502, "empty_stream", "上游返回了空响应体")
   const parser = createSSEParser()
@@ -137,7 +137,17 @@ async function collectStream(res, { protocol, idleMs, model, signal }) {
     for (;;) {
       // 宿主取消后必须停止继续吃上游（否则白烧配额，且 cancel 要等整段读完才生效）
       if (signal?.aborted) throw new ApiError(499, "cancelled", "请求已取消")
-      const r = await withIdle(reader.read(), idleMs, "上游流")
+      let r
+      try {
+        r = await withIdle(reader.read(), idleMs, "上游流")
+      } catch (err) {
+        // 真实 undici 语义：abort 落在挂起的 body.read() 上时直接以 AbortError 拒绝；
+        // 必须在异常落点就归 499，不能等循环顶部，否则取消会被误记成 502 aggregate_failed。
+        if (signal?.aborted || err?.name === "AbortError" || /abort/i.test(err?.message ?? "")) {
+          throw new ApiError(499, "cancelled", "请求已取消")
+        }
+        throw err
+      }
       if (r.done) break
       bytes += r.value?.byteLength ?? 0
       if (bytes > MAX_JSON_BYTES) {
@@ -203,6 +213,14 @@ async function collectStream(res, { protocol, idleMs, model, signal }) {
   }
   if (!agg.completed && !agg.incomplete) throw new ApiError(504, "incomplete_stream", "上游 Responses 流未收到 response.completed / response.incomplete（响应被截断）")
   return agg.result()
+}
+
+function errorHeaders(norm, upstreamHeaders) {
+  const headers = {}
+  if (norm.signIn === "expired") headers["x-magpie-sign-in"] = "expired"
+  if (norm.signIn === "kept") headers["x-magpie-sign-in"] = "kept"
+  if (norm.status === 429) headers["retry-after"] = String(norm.retryAfter ?? upstreamHeaders?.get?.("retry-after") ?? "5")
+  return headers
 }
 
 function jsonResponse(payload, status = 200) {
@@ -329,12 +347,8 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
       const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000 })
       const body = parseJsonSafe(text)
       const norm = normalizeVendorError(res.status, body)
-      const outHeaders = {}
-      if (norm.signIn === "expired") outHeaders["x-magpie-sign-in"] = "expired"
-      if (norm.signIn === "kept") outHeaders["x-magpie-sign-in"] = "kept"
-      if (res.status === 429 || norm.status === 429) outHeaders["retry-after"] = String(norm.retryAfter ?? res.headers.get("retry-after") ?? "5")
       log(`upstream ${res.status} ${norm.code}`)
-      return errorResponse(norm.status, norm.code, norm.message, outHeaders)
+      return errorResponse(norm.status, norm.code, norm.message, errorHeaders(norm, res.headers))
     }
 
     const protocol = isResponses ? "responses" : "messages"
@@ -343,31 +357,27 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
 
     // GET /models 之类：非错误 JSON 原样转发（不再无谓 parse+stringify），只拦 200 错误信封
     if (method === "GET" || method === "HEAD" || isCountTokens) {
-      if (contentType.includes("application/json")) {
-        const text = await readTextBounded(res, { maxBytes: MAX_JSON_BYTES, timeoutMs: 15_000 })
-        const body = parseJsonSafe(text)
-        if (body && isErrorEnvelope(body) && !Array.isArray(body.data) && !Array.isArray(body.models)) {
-          const norm = normalizeVendorError(res.status, body)
-          return errorResponse(norm.status, norm.code, norm.message, norm.signIn === "expired" ? { "x-magpie-sign-in": "expired" } : {})
-        }
-        return body ? jsonResponse(body, res.status) : errorResponse(502, "invalid_upstream_body", "上游返回了无法解析的响应体")
+      const text = await readTextBounded(res, { maxBytes: MAX_JSON_BYTES, timeoutMs: 15_000 })
+      const body = parseJsonSafe(text)
+      if (body && isErrorEnvelope(body) && !Array.isArray(body.data) && !Array.isArray(body.models)) {
+        const norm = normalizeVendorError(res.status, body)
+        return errorResponse(norm.status, norm.code, norm.message, errorHeaders(norm, res.headers))
       }
-      return res
+      if (body && (method !== "HEAD") && (contentType.includes("application/json") || /^\s*[{[]/.test(text))) return jsonResponse(body, res.status)
+      if (method === "HEAD" || res.status === 204 || res.status === 304) return res
+      return errorResponse(502, "invalid_upstream_body", "上游返回了无法解析的响应体")
     }
 
     if (isSSE) {
       if (clientWantedStream) return passthrough(res, idle)
       try {
         const model = typeof parsedBody?.model === "string" ? parsedBody.model : ""
-        const result = await collectStream(res, { protocol: protocol, idleMs: idle, model, signal })
+        const result = await collectStream(res, { protocol: protocol, idleMs: idle, model, signal, log })
         if (protocol === "messages" && typeof result.model !== "string") result.model = model
         return jsonResponse(result)
       } catch (err) {
         if (err instanceof ApiError) {
-          const headers = {}
-          if (err.signIn === "expired") headers["x-magpie-sign-in"] = "expired"
-          if (err.signIn === "kept") headers["x-magpie-sign-in"] = "kept"
-          if (err.status === 429) headers["retry-after"] = String(err.retryAfter ?? "5")
+          const headers = errorHeaders(err, res.headers)
           return errorResponse(err.status, err.code, err.message, headers)
         }
         // SSE carry 溢出等自带 status/code 的护栏错误要原样映射（不能一律 502）。
@@ -386,11 +396,11 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
       const fake = new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } })
       try {
         const model = typeof parsedBody?.model === "string" ? parsedBody.model : ""
-        const result = await collectStream(fake, { protocol: protocol, idleMs: idle, model, signal })
+        const result = await collectStream(fake, { protocol: protocol, idleMs: idle, model, signal, log })
         if (protocol === "messages" && typeof result.model !== "string") result.model = model
         return jsonResponse(result)
       } catch (err) {
-        if (err instanceof ApiError) return errorResponse(err.status, err.code, err.message)
+        if (err instanceof ApiError) return errorResponse(err.status, err.code, err.message, errorHeaders(err, res.headers))
         if (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 && typeof err.code === "string") {
           return errorResponse(err.status, err.code, err?.message ?? "上游流解析失败")
         }
@@ -402,11 +412,7 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
     }
     if (isErrorEnvelope(payload)) {
       const norm = normalizeVendorError(res.status, payload)
-      const headers = {}
-      if (norm.signIn === "expired") headers["x-magpie-sign-in"] = "expired"
-      if (norm.signIn === "kept") headers["x-magpie-sign-in"] = "kept"
-      if (norm.status === 429) headers["retry-after"] = String(norm.retryAfter ?? res.headers.get("retry-after") ?? "5")
-      return errorResponse(norm.status, norm.code, norm.message, headers)
+      return errorResponse(norm.status, norm.code, norm.message, errorHeaders(norm, res.headers))
     }
     if (clientWantedStream) {
       return sseResponse(protocol === "responses" ? responsesToSSE(payload) : anthropicMessageToSSE(payload))

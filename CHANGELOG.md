@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.3
+
+红队复核轮：三路独立红队（契约 / 协议 / 测试门禁）对着 0.1.2 实际二进制打，
+确认 8 类缺陷（含 2 个 P1）并全部修掉，测试 143 → 182，另补 4 处门禁漏洞。
+
+### 修复（按严重度）
+
+- **P1 `log is not defined`：一帧坏 data 毁掉整段回答（502）**。`collectStream` 里「未解析帧」告警引用了闭包外的 `log`，任何上游发来的非 JSON `data:` 行（`data: ping`、`data: [DONE] ` 带尾空格、被截断的 JSON）都会抛 `ReferenceError` → 502 `aggregate_failed`，而正文其实已经在缓冲里。改为把 `log` 作为参数传入，并用可注入的空函数兜底；告警绝不再成为失败点。
+- **P1 `windows[].used` 传了 USD 绝对值**：宿主把 `used` 当**百分比**（0–100）渲染与排序。limit 3 / used 3 的耗尽窗口原显示 `3%`，且 `used >= 98` 的「最后消耗」判定永不触发。现在 `used = used/limit*100`（保留 2 位、夹在 0–100），绝对值另放 `amount`。
+- **P1 死 key 报 `403 forbidden / kept`**：401 + `{"type":"error","error":{"type":"authentication_error"}}` 落进「模型级」降级分支，宿主永远不提示重新登录。`authentication_error` 纳入 `AUTH_CODES`，并把降级收窄到真正的模型/白名单码（`model_*` / `permission_error` / `forbidden` / "not available for this group"）。
+- **P2 `response.completed` 空壳 output 吞掉全部 delta**：原逻辑「`output` 非空就照抄」，而 `[{type:"message",content:[]}]`、`[{...text:""}]` 都是非空。改用 `hasReadableOutput()` 判定是否真有可读内容，空壳一律用 delta 回填。
+- **P2 abort 落在挂起的 `reader.read()` 上变 502**：真实的 `AbortError` 从 `read()` 抛出时，原来被当成聚合失败。现在映射为 499 `cancelled`。
+- **P2 带内 `invalid_request_error` / `permission_error` / `not_found_error` 全落 502**：站点强制流式，首字节之后的错误只能走带内帧，这三类原来没有码表映射，上下文超长/参数非法/分组受限都被宿主当上游故障重试。现在分别归一到 400 / 403 `kept` / 404 `kept`。
+- **P2 GET/`count_tokens` 分支吃 `content-type` 豁免**：`200 + {"code":"INVALID_API_KEY"}` 而 content-type 是 `text/plain`/`text/html` 时被当成功正文透传。改为不论 content-type 都解析并判错误信封。
+- **P3**：GET 分支带内 429 缺 `retry-after`；`text/plain` 伪 SSE 抢救路径丢 `x-magpie-sign-in` / `retry-after`；`codeOf` 把 `body.type`（如 `"message"`）当业务码，使合法空 content 被误判错误信封；目录读取出 `__proto__` id 会改模型表原型并拖垮整份目录；宿主取消目录请求会把静态兜底写进 30s 失败缓存；额度单飞共享首个调用方的 `signal`（发起方取消毒化搭车方）且取消会写 5s 失败缓存；额度手动刷新（`asked`/`printOnly`）不跳缓存。
+
+### 门禁
+
+- **`node --test` 空目录也全绿**：新增 `scripts/gate-tests.mjs`（`npm test` 走它），断言必需 13 个测试文件齐全 + 运行条数 ≥ 182 基线 + `pass === tests`。删掉整份回归文件或清空 `tests/` 都会红。
+- **扫描器把自己豁免了**：`scripts/check.mjs` 与 `tests/contract.test.mjs` 原来互相排除，等于把最该扫的两个文件放过。现在用字符串拼接构造正则（避免自匹配），全量扫描 29 个文件，新增 `sk-` / `ghp_` / `xox` / `AKIA` / `Bearer` 五类凭据面。
+- **图标只做 base64 正则**：新增解码后 SVG 结构校验（必须以 `<svg` 开头、`</svg>` 收尾、属性都带引号）。
+- **`auth.maxConcurrency` 与 manifest 漂移**：新增一致性检查。
+- **CI**：加 `timeout-minutes: 15` 与 `concurrency`（同 ref 只跑最新），push 限定 `main`。
+
+### 测试
+
+- 新增 `tests/redfix.test.mjs`（38 项）：每类修复一条锁，含坏帧三态、completed 空壳三态、挂起 read 上的 abort、8 类带内错误类型表、3×3 content-type 漂移网格、GET 带内 429 头、伪 SSE 头一致性、合法空 content、401 降级 / 不降级双例、目录取消不毒化 + 原型名 id、额度单飞取消隔离、手动刷新跳缓存、HEAD 透传。
+- 更新 `usage` / `runtime` / `contract` 中把 `used` 断言成绝对值的 4 处（语义变更必须同步锁）。
+
 ## 0.1.2
 
 收尾轮：把「已知但不阻塞」的小项全部补上，并给每条补丁加回归锁（测试 93 → 143）。

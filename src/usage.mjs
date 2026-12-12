@@ -22,6 +22,15 @@ function num(v) {
   return null
 }
 
+function usedPercent(used, limit) {
+  if (used === null || limit === null || limit <= 0) return undefined
+  return Math.max(0, Math.min(100, Math.round((used / limit) * 10000) / 100))
+}
+
+function quotaWindow(name, limit, used, extra = {}) {
+  const pct = usedPercent(used, limit)
+  return { name, limit, unit: "USD", span: 0, ...(pct === undefined ? {} : { used: pct }), ...(used === null ? {} : { amount: used }), ...extra }
+}
 function windowName(id) {
   return { "5h": "5 小时", "1d": "今日", "7d": "本周" }[id] ?? String(id)
 }
@@ -51,14 +60,7 @@ export function mapUsage(payload) {
   const used = num(quota?.used)
   const remaining = num(quota?.remaining ?? payload.remaining)
   if (limit !== null && limit > 0 && used !== null) {
-    windows.push({
-      name: "额度",
-      limit,
-      used,
-      unit: "USD",
-      span: 0,
-      ...(remaining !== null ? { display: `余 $${remaining.toFixed(2)}` } : {}),
-    })
+    windows.push(quotaWindow("额度", limit, used, remaining !== null ? { display: `余 $${remaining.toFixed(2)}` } : {}))
   } else if (remaining !== null) {
     // 只有余额、没有额度上限：balance 不参与路由（绝不能写 used:0）
     windows.push({ name: "余额", balance: remaining, unit: "USD", display: `$${remaining.toFixed(2)}` })
@@ -74,7 +76,7 @@ export function mapUsage(payload) {
     for (const [name, lim, usd] of pairs) {
       const l = num(lim)
       const u = num(usd)
-      if (l !== null && l > 0 && u !== null) windows.push({ name, limit: l, used: u, unit: "USD" })
+      if (l !== null && l > 0 && u !== null) windows.push({ name, limit: l, used: usedPercent(u, l), amount: u, unit: "USD" })
     }
   }
 
@@ -83,8 +85,10 @@ export function mapUsage(payload) {
       const l = num(rl?.limit)
       const u = num(rl?.used)
       if (l === null || l <= 0) continue
+      const pct = usedPercent(u, l)
       const w = { name: windowName(rl?.window), limit: l, unit: rl?.unit ?? "USD" }
-      if (u !== null) w.used = u
+      if (pct !== undefined) w.used = pct
+      if (u !== null) w.amount = u
       const resetAt = isoOf(rl?.reset_at)
       if (resetAt) w.resetsAt = resetAt
       const rest = num(rl?.remaining)
@@ -101,30 +105,53 @@ export function mapUsage(payload) {
   return out
 }
 
-export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs = TIMEOUT_MS, cache }) {
+// 单体取消：只影响自己，不写缓存、不影响共享 inflight（AC8：发起方记账、搭车方取消不毒化全员）
+function cancelledResult() {
+  return { windows: [], signIn: "kept", error: "cancelled" }
+}
+
+function withCallerAbort(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(cancelledResult())
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (v) => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener?.("abort", onAbort)
+      resolve(v)
+    }
+    const onAbort = () => finish(cancelledResult())
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(finish, () => finish(cancelledResult()))
+  })
+}
+
+export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs = TIMEOUT_MS, cache, force = false }) {
   if (!key) return { windows: [] }
   // 宿主会在一次渲染里连问多次额度：短 TTL + inflight 去重，避免把站点打成 429。
   const store = cache ?? defaultCache
   const hit = store.get(key)
-  if (hit && Date.now() - hit.at < (hit.failed ? FAIL_TTL_MS : OK_TTL_MS)) return hit.value
+  if (!force && hit && Date.now() - hit.at < (hit.failed ? FAIL_TTL_MS : OK_TTL_MS)) return withCallerAbort(Promise.resolve(hit.value), signal)
   const running = store.get(`inflight:${key}`)
-  if (running) return running
+  if (running) return withCallerAbort(running, signal)
 
+  // 共享任务只绑自己的超时 ctrl：调用方 signal 不进共享 promise，
+  // 否则第一个调用方取消会把搭车方一起打成 aborted（并把失败写进缓存）。
   const task = (async () => {
     const ctrl = new AbortController()
-    const merged = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
     const timer = setTimeout(() => ctrl.abort(new Error("usage timeout")), timeoutMs)
     try {
       const res = await fetchImpl("https://openminds.one/v1/usage", {
         method: "GET",
         headers: { authorization: `Bearer ${key}`, "x-api-key": key, "user-agent": userAgent, "accept-encoding": "identity" },
-        signal: merged,
+        signal: ctrl.signal,
       })
       if (!res.ok) {
         const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000 })
         const body = parseJsonSafe(text)
         let msg = `OpenMinds ${res.status}`
-        if (body) msg = body?.error?.message ?? body?.message ?? body?.error ?? msg
+        if (body) msg = body?.error?.message ?? body?.message ?? (typeof body?.error === "string" ? body.error : msg)
         // 站点可把 /v1/usage 整个关掉（实测 404 unsupported_endpoint：
         // "This service only supports Codex CLI, Claude Code and Gemini CLI."）。
         // 额度读不到不是账号失效：只有错误体自己说是账号级才算 expired。
@@ -150,6 +177,8 @@ export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs =
       store.set(key, { at: Date.now(), value: out, failed: false })
       return out
     } catch (err) {
+      // 超时 ctrl 触发（AbortError）不是账号问题：不写失败缓存，下一轮立刻重试。
+      if (err?.name === "AbortError" || /abort/i.test(err?.message ?? "")) return cancelledResult()
       // 网络/超时：读不到额度，账号本身没被判死
       const out = { windows: [], signIn: "kept", error: String(err?.message ?? err) }
       store.set(key, { at: Date.now(), value: out, failed: true })
@@ -160,7 +189,7 @@ export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs =
     }
   })()
   store.set(`inflight:${key}`, task)
-  return task
+  return withCallerAbort(task, signal)
 }
 
 const defaultCache = new Map()

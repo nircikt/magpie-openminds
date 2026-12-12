@@ -68,13 +68,15 @@ key 存在 Magpie 原有的 plugin-auth 里，按 provider id `openminds` 隔离
 ## 开发
 
 ```powershell
-npm test                                   # = node --test（自动发现 tests/*.test.mjs，PowerShell 不展开 glob）
-npm run check                              # 编码/路径/契约/模型形状门禁
+npm test                                   # = scripts/gate-tests.mjs（跑 node --test 并断言条数下限 + 必需文件齐全）
+npm run test:raw                           # 只跑 node --test，不做门禁
+npm run check                              # 编码/路径/凭据/契约/模型形状/图标门禁
 node scripts/verify-release.mjs .          # 发布验收（省略 tag 时按 package.json 版本推导 vX.Y.Z）
 node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 ```
 
 > PowerShell 与 cmd 都不会展开 `tests/*.test.mjs`，所以不要用 `node --test tests/*.test.mjs` 当门禁命令；CI 与本地都走 `npm test`。
+> `node --test` 自身对「空目录 / 删掉整份测试文件」都返回 0，因此门禁必须核对**运行条数**（基线 182）与必需文件清单——`npm test` 已经这么做了。
 
 测试分层：
 
@@ -85,6 +87,7 @@ node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 | `tests/selfcheck.test.mjs` | 交付自检：导出形状、config/auth 契约、fallback 标记、凭据不外泄、版本一致 |
 | `tests/models.test.mjs` | 模型表形状门禁：静态/动态同源、五类布尔、limit 合法、上限覆盖环境变量 |
 | `tests/patches-012.test.mjs` | 字节级护栏（UTF-8 计数）、调用方取消传播、额度 TTL 与瞬态文案、Responses 空 output 回填 |
+| `tests/redfix.test.mjs` | 红队复核轮：坏帧容错、completed 空壳回填、挂起 read 上的 abort、带内 8 类错误码表、content-type 漂移、`used` 百分比、目录/额度取消隔离 |
 
 源码结构：`index.mjs`（装配）→ `src/provider.mjs`（模型与协议分叉）→ `src/relay.mjs`（强制流式与错误归一）→ `src/{anthropic,responses,sse}.mjs`（SSE 聚合）→ `src/{catalog,usage,errors}.mjs`（目录/额度/错误）。
 

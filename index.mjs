@@ -121,7 +121,13 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
         const auth = typeof getAuth === "function" ? await getAuth().catch(() => null) : null
         const key = keyOf(auth)
         if (!key) return { windows: [] }
-        return readUsage({ fetchImpl, key, userAgent: USER_AGENT, signal: opts?.signal })
+        return readUsage({
+          fetchImpl,
+          key,
+          userAgent: USER_AGENT,
+          signal: opts?.signal,
+          force: opts?.asked === true || opts?.printOnly === true,
+        })
       },
 
       // 没有 refresh 端点：静态 sk- 密钥不声明续期（伪造续期只会写坏账号）

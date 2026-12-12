@@ -43,6 +43,7 @@ const AUTH_CODES = new Set([
   "unauthorized",
   "auth_unauthorized",
   "invalid_token",
+  "authentication_error",
   "token_expired",
   "api_key_disabled",
   "api_key_expired",
@@ -57,9 +58,19 @@ const MODEL_CODES = [
   /^model_not_supported$/,
 ]
 
+// body.type 只有长得像错误类型时才能当业务码：{type:"message",content:[]} 这种成功体
+// 会被误判成错误信封（code="message"），必须排除。
+const ERROR_TYPE_RE = /^(?:error|.+_error)$/i
+
 export function codeOf(body) {
   if (!body || typeof body !== "object") return ""
-  const candidates = [body.code, body.error?.code, body.error?.type, body.type, body.reason]
+  const candidates = [
+    body.code,
+    body.error?.code,
+    body.error?.type,
+    typeof body.type === "string" && ERROR_TYPE_RE.test(body.type) ? body.type : undefined,
+    body.reason,
+  ]
   for (const c of candidates) {
     if (typeof c === "string" && c.trim()) return c.trim()
     if (typeof c === "number" && Number.isFinite(c)) return String(c)
@@ -122,8 +133,11 @@ export function normalizeVendorError(status, body) {
   const lower = code.toLowerCase()
 
   if (status === 401 || isAuthCode(code)) {
-    // 401 也优先看显式业务码：模型/额度文案里带 token 字样不等于账号失效。
-    if (status === 401 && !isAuthCode(code) && !/^http_401$/i.test(lower)) {
+    // 401 也优先看显式业务码：只有「模型级/白名单限制」这类明确码/文案才降级为 403，
+    // 不能把 authentication_error 这种标准认证错误当作 kept，否则死 key 永远不提示重登。
+    const modelOnly = /^(model_not_found|model_unavailable|unsupported_model|model_not_allowed|model_not_supported|permission_error|forbidden)$/i.test(lower)
+      || /not available for this group/i.test(vendorMessage)
+    if (status === 401 && !isAuthCode(code) && !/^http_401$/i.test(lower) && modelOnly) {
       return { status: 403, code: "forbidden", message: vendorMessage || "无权访问该资源", signIn: "kept" }
     }
     return { status: 401, code: "sign_in_expired", signIn: "expired", message: vendorMessage || "OpenMinds 密钥无效或已失效，请重新登录" }
@@ -140,13 +154,24 @@ export function normalizeVendorError(status, body) {
     return { status: 429, code: "rate_limited", message: vendorMessage || "请求过于频繁或额度受限", retryAfter: retryAfterOf(body) }
   }
   if (/^(overloaded|overloaded_error|server_overloaded)/i.test(lower)) {
-    return { status: 503, code: "upstream_unavailable", message: vendorMessage || "上游过载，请稍后再试" }
+    return { status: 503, code: "upstream_unavailable", message: vendorMessage || "上游过载，请稍后再试", signIn: "kept" }
   }
   if (/^(insufficient_balance|billing|billing_error|credit_balance)/i.test(lower)) {
-    return { status: 402, code: "insufficient_balance", message: vendorMessage || "余额不足" }
+    return { status: 402, code: "insufficient_balance", message: vendorMessage || "余额不足", signIn: "kept" }
+  }
+  // 站点强制流式：首字节之后的一切错误只能走带内帧，所以这几类标准 Anthropic 错误类型
+  // 必须在码表里归一，不能一律落 502（否则上下文超长/参数非法/分组权限全被当上游故障重试）。
+  if (/^(invalid_request_error|invalid_parameter|bad_request)$/i.test(lower)) {
+    return { status: 400, code: "invalid_request_error", message: vendorMessage || "请求参数不被接受" }
+  }
+  if (/^(permission_error|forbidden_error)$/i.test(lower)) {
+    return { status: 403, code: "permission_error", message: vendorMessage || "无权访问该资源（分组或白名单限制）", signIn: "kept" }
+  }
+  if (/^(not_found_error|not_found)$/i.test(lower)) {
+    return { status: 404, code: "model_unavailable", message: vendorMessage || "模型或资源不存在", signIn: "kept" }
   }
   if (lower === "unsupported_endpoint") {
-    return { status: 404, code: "unsupported_endpoint", message: vendorMessage || "该站点不支持此端点" }
+    return { status: 404, code: "unsupported_endpoint", message: vendorMessage || "该站点不支持此端点", signIn: "kept" }
   }
   if (status === 402) {
     return { status: 402, code: "insufficient_balance", message: vendorMessage || "余额不足" }

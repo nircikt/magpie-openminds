@@ -14,7 +14,7 @@ export function createResponsesAggregator() {
   const refusalByIndex = new Map()
   const items = new Map()
   // content_index 是同一 item 内多个 content part 的区别位；只按 output_index 合并会把多段拼成一段。
-  const partKey = (d) => (Number.isFinite(d.content_index) ? `${d.output_index}:${d.content_index}` : d.output_index)
+  const partKey = (d) => `${Number(d.output_index) ?? d.output_index}:${Number.isFinite(d.content_index) ? d.content_index : 0}`
 
   return {
     get error() {
@@ -105,10 +105,15 @@ export function createResponsesAggregator() {
         return { ...base, status: incomplete ? "incomplete" : "completed", output }
       }
       if (completed) {
-        // 标准形态：completed 带完整 output，直接用它（权威）。
-        if (Array.isArray(completed.output) && completed.output.length > 0) return completed
-        // 少数网关只回 {id,usage,status}：此时若已累积 delta 却照抄空 output，回答会凭空消失。
-        // 只用 delta 补回 output，其余字段（id/usage/status）仍以 completed 为准。
+        const hasReadableOutput = (o) => Array.isArray(o) && o.some((item) => {
+          if (!item || typeof item !== "object") return false
+          if (item.type && item.type !== "message") return true
+          return Array.isArray(item.content) && item.content.some((part) => part && typeof part === "object"
+            && ((typeof part.text === "string" && part.text.trim()) || (typeof part.refusal === "string" && part.refusal.trim())))
+        })
+        // 标准形态：completed 带真正可读 output，直接用它（权威）。
+        // 少数网关只回壳对象/空 content，正文全靠 delta：此时必须回填，否则静默 200 空回答。
+        if (hasReadableOutput(completed.output)) return completed
         const filled = build(completed)
         return filled.output.length ? filled : completed
       }

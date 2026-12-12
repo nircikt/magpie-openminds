@@ -5,13 +5,24 @@ import { mapUsage, readUsage } from "../src/usage.mjs"
 // 每个用例独立缓存，避免 30s TTL 串味
 const fresh = (opts) => readUsage({ userAgent: "t", cache: new Map(), ...opts })
 
-test("按量计费：quota 同时给 limit/used → 参与路由的窗口", () => {
+// 契约铁律：windows[].used 是「已用百分比」（0–100），绝对量放 amount。
+// 把 USD 金额直接写进 used 会让 limit=3/used=3 显示成 3%，耗尽账号排不到队尾。
+test("按量计费：quota 同时给 limit/used → used 是百分比，amount 是金额", () => {
   const out = mapUsage({ mode: "quota_limited", quota: { limit: 10, used: 2.5, remaining: 7.5, unit: "USD" }, remaining: 7.5, unit: "USD" })
   const w = out.windows.find((x) => x.name === "额度")
   assert.equal(w.limit, 10)
-  assert.equal(w.used, 2.5)
+  assert.equal(w.used, 25)
+  assert.equal(w.amount, 2.5)
   assert.equal(w.unit, "USD")
   assert.match(w.display, /7\.50/)
+})
+
+test("耗尽窗口 used=100（宿主可据此把账号排到最后）", () => {
+  const out = mapUsage({ mode: "quota_limited", rate_limits: [{ window: "1d", limit: 3, used: 3, remaining: 0 }] })
+  const w = out.windows.find((x) => x.name === "今日")
+  assert.equal(w.used, 100)
+  assert.equal(w.amount, 3)
+  assert.ok(w.used >= 98)
 })
 
 test("只有余额没有额度 → 只给 balance，绝不写 used:0", () => {
@@ -21,7 +32,7 @@ test("只有余额没有额度 → 只给 balance，绝不写 used:0", () => {
   assert.equal("used" in w, false)
 })
 
-test("rate_limits → 5h/1d/7d 窗口（名称为中文，used 原样）", () => {
+test("rate_limits → 5h/1d/7d 窗口（名称为中文，used 为百分比）", () => {
   const out = mapUsage({
     mode: "quota_limited",
     quota: { limit: 5, used: 1, remaining: 4, unit: "USD" },
@@ -35,7 +46,8 @@ test("rate_limits → 5h/1d/7d 窗口（名称为中文，used 原样）", () =>
   assert.ok(names.includes("今日"))
   const five = out.windows.find((w) => w.name === "5 小时")
   assert.equal(five.limit, 1)
-  assert.equal(five.used, 0.25)
+  assert.equal(five.used, 25)
+  assert.equal(five.amount, 0.25)
   assert.equal(five.resetsAt, "2026-12-13T05:00:00Z")
 })
 
@@ -48,7 +60,8 @@ test("订阅分组：daily / weekly / monthly 三条额度", () => {
   assert.equal(out.plan, "公益月卡")
   assert.equal(out.windows.length, 3)
   assert.equal(out.windows[0].limit, 2)
-  assert.equal(out.windows[0].used, 1)
+  assert.equal(out.windows[0].used, 50)
+  assert.equal(out.windows[0].amount, 1)
 })
 
 test("limit 为 0 或缺失时不产窗口（0 = 不限量，不是已用尽）", () => {
@@ -91,7 +104,8 @@ test("readUsage：正常响应被打成 windows", async () => {
   const payload = { mode: "quota_limited", quota: { limit: 20, used: 5, remaining: 15, unit: "USD" } }
   const out = await fresh({ fetchImpl: async () => new Response(JSON.stringify(payload), { status: 200 }), key: "k" })
   assert.equal(out.windows[0].limit, 20)
-  assert.equal(out.windows[0].used, 5)
+  assert.equal(out.windows[0].used, 25)
+  assert.equal(out.windows[0].amount, 5)
 })
 
 test("readUsage：命中缓存不再发请求；不同 key 互不串味", async () => {

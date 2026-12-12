@@ -1,9 +1,19 @@
 name: plugin checks
+
 on:
   push:
+    branches: [main]
   pull_request:
+
+# push + PR 同时触发时只保留最新一次，避免同一提交双跑
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    # 挂起的测试不许吃满 GitHub 默认 6 小时
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -15,6 +25,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      # 同一口径：本地 `npm test` / `npm run check` 与 CI 完全一致，避免 README 命令与门禁分叉
+      # 同一口径：本地 `npm test` / `npm run check` 与 CI 完全一致，避免 README 命令与门禁分叉。
+      # npm test 走 scripts/gate-tests.mjs：不只跑 node --test，还断言测试条数下限与必需文件齐全
+      # （空目录 0 测试、删掉整份回归文件都曾让 node --test 全绿）。
       - run: npm test
       - run: npm run check

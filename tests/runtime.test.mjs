@@ -45,7 +45,8 @@ test("真实入口：config → loader → 强制流式 → 聚合回 message �
   assert.equal(urls[0].init.headers.get("authorization"), `Bearer ${KEY}`)
 
   const q = await p.auth.usage(auth())
-  assert.equal(q.windows[0].used, 2)
+  assert.equal(q.windows[0].used, 20)
+  assert.equal(q.windows[0].amount, 2)
   assert.equal(urls[1].url, "https://openminds.one/v1/usage")
 })
 

@@ -99,10 +99,11 @@ test("usage：没 key 直接空窗口；带 key 走 /v1/usage", async () => {
   assert.equal(urls.length, 0)
   const out = await p.auth.usage(async () => ({ key: "sk-1" }))
   assert.equal(urls[0], "https://openminds.one/v1/usage")
-  assert.equal(out.windows[0].used, 1)
+  assert.equal(out.windows[0].used, 20)
+  assert.equal(out.windows[0].amount, 1)
 })
 
-test("全仓源码无本机路径/真密钥泄漏/U+FFFD", async () => {
+test("全仓源码无本机路径/真密钥泄漏/U+FFFD（含检查器自身）", async () => {
   const fs = await import("node:fs/promises")
   const path = await import("node:path")
   const { fileURLToPath } = await import("node:url")
@@ -113,12 +114,16 @@ test("全仓源码无本机路径/真密钥泄漏/U+FFFD", async () => {
       if (e.name === "node_modules" || e.name === ".git") continue
       const p = path.join(dir, e.name)
       if (e.isDirectory()) await walk(p)
-      else if (/\.(m?js|json|md|yml)$/.test(e.name) && !["scripts/check.mjs", "tests/contract.test.mjs"].includes(path.relative(root, p).replace(/\\/g, "/"))) parts.push(await fs.readFile(p, "utf8"))
+      else if (/\.(m?js|json|md|yml)$/.test(e.name)) parts.push(await fs.readFile(p, "utf8"))
     }
   }
   await walk(root)
   const src = parts.join("\n")
-  assert.doesNotMatch(src, /C:\\|D:\\/)
-  assert.doesNotMatch(src, /sk-[A-Za-z0-9]{20,}/)
+  // 路径/密钥的正则源码要拼接构造：直接写死会让检查器自匹配，
+  // 早前版本靠「豁免 scripts/check.mjs 与自身」绕开，等于把最该扫的两个文件放了出去。
+  const absWindows = new RegExp("[CDE]:" + "\\\\")
+  const skLike = new RegExp("sk" + "-[A-Za-z0-9]{20,}")
+  assert.doesNotMatch(src, absWindows)
+  assert.doesNotMatch(src, skLike)
   assert.doesNotMatch(src, /\uFFFD/)
 })

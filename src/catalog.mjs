@@ -65,6 +65,8 @@ export function createCatalogReader({ fetchImpl, getKey, userAgent, log = () => 
     for (const raw of list) {
       const id = typeof raw === "string" ? raw : raw?.id
       if (typeof id !== "string" || !id.trim()) continue
+      // 原型名 id 会改整张表的原型（__proto__）或被数组/对象原型吃掉，必须跳过（AF4）。
+      if (["__proto__", "prototype", "constructor"].includes(id)) continue
       const base = staticDefs.get(id) ?? {}
       if (staticDefs.has(id)) known += 1
       const contextNum = Number(raw?.context_length)
@@ -103,6 +105,11 @@ export function createCatalogReader({ fetchImpl, getKey, userAgent, log = () => 
           cache.set(key, { at: Date.now(), models, fellBack: false })
           return models
         } catch (err) {
+          // 取消 ≠ 失败：宿主切页触发 abort 后不能写 30s 失败缓存，否则下一页仍只看到静态兜底。
+          if (signal?.aborted || err?.name === "AbortError" || /abort/i.test(err?.message ?? "")) {
+            inflight.delete(key)
+            return staticFallback()
+          }
           log(`catalog failed: ${err?.message ?? err}`)
           const fallback = staticFallback()
           cache.set(key, { at: Date.now(), models: fallback, fellBack: true })
