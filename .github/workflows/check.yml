@@ -1,0 +1,20 @@
+name: plugin checks
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      # 同一口径：本地 `npm test` / `npm run check` 与 CI 完全一致，避免 README 命令与门禁分叉
+      - run: npm test
+      - run: npm run check

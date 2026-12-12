@@ -5,7 +5,7 @@
 //      Anthropic Messages（claude 系）与 OpenAI Responses（gpt / codex 系）。
 //   2. 站点只接受 stream:true → loader 里的 relay 无条件强制流式，
 //      非流式调用由插件把 SSE 聚合回 JSON（否则宿主拿到的就是 400 stream_required）。
-//   3. /v1/models 与 /v1/usage 用同一把 sk- 密钥可读 → 目录与额度卡片都不需要网页登录态。
+//   3. /v1/models 用同一把 sk- 密钥可读；/v1/usage 在部分分组已 404 unsupported_endpoint，读不到就显式说清、不标账号失效。
 import { createRequire } from "node:module"
 import {
   PROVIDER,
@@ -22,7 +22,7 @@ import {
 import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
 import { readUsage, mapUsage } from "./src/usage.mjs"
-import { errorResponse, parseJsonSafe } from "./src/errors.mjs"
+import { errorResponse, parseJsonSafe, numOption } from "./src/errors.mjs"
 
 const pkg = createRequire(import.meta.url)("./package.json")
 const VERSION = pkg.version
@@ -58,6 +58,8 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       keyOf,
       userAgent: USER_AGENT,
       log,
+      // 上游空闲超时可调：options.idleMs / options.timeoutMs / 环境变量；0 = 关掉看门狗。
+      idleMs: numOption(options?.idleMs ?? options?.timeoutMs ?? process.env.OPENMINDS_IDLE_MS, 180_000),
     })
 
   return {
@@ -77,7 +79,7 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 2,
+      maxConcurrency: 1,
       methods: [
         {
           type: "api",
@@ -116,7 +118,7 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       },
 
       async usage(getAuth, _provider, opts = {}) {
-        const auth = await getAuth().catch(() => null)
+        const auth = typeof getAuth === "function" ? await getAuth().catch(() => null) : null
         const key = keyOf(auth)
         if (!key) return { windows: [] }
         return readUsage({ fetchImpl, key, userAgent: USER_AGENT, signal: opts?.signal })
@@ -130,7 +132,7 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       async models(provider, ctx = {}) {
         const auth = ctx?.auth
         const key = keyOf(auth)
-        if (!key) return modelsForProvider()
+        if (!key) return catalog.read("")
         return catalog.read(key)
       },
     },

@@ -59,18 +59,23 @@ ok(shapeOk, "五类布尔 + api.id + 动态 toolcall 形状正确")
 ok(Object.values(staticModels).every((m) => typeof m.tool_call === "boolean" && !("toolcall" in m)), "静态 tool_call 形状正确")
 
 console.log("== 源码编码 ==")
+const { readdir } = await import("node:fs/promises")
+async function walk(dir) {
+  const out = []
+  for (const e of await readdir(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name)
+    if (e.isDirectory()) out.push(...await walk(p))
+    else if (/\.(mjs|js|json|md|yml|yaml)$/.test(e.name)) out.push(path.relative(root, p).replace(/\\/g, "/"))
+  }
+  return out
+}
 const files = [
-  "index.mjs",
-  "src/provider.mjs",
-  "src/relay.mjs",
-  "src/errors.mjs",
-  "src/catalog.mjs",
-  "src/usage.mjs",
-  "src/anthropic.mjs",
-  "src/responses.mjs",
-  "src/sse.mjs",
-  "scripts/check.mjs",
-  ...(await (await import("node:fs/promises")).readdir(path.join(root, "tests"))).filter((f) => f.endsWith(".mjs")).map((f) => `tests/${f}`),
+  ...await walk(path.join(root, "src")),
+  ...await walk(path.join(root, "tests")),
+  ...await walk(path.join(root, "scripts")),
+  "index.mjs", "package.json", "README.md",
+  ...(await readdir(path.join(root, ".github/workflows"), { withFileTypes: true }).catch(() => []))
+    .filter((e) => e.isFile()).map((e) => `.github/workflows/${e.name}`),
 ]
 let clean = true
 for (const f of files) {

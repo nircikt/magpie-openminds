@@ -39,11 +39,11 @@ test("401 与账号码 → expired；5xx → 503 且无 signIn", () => {
   assert.equal(b.signIn, undefined)
 })
 
-test("模型级码 → 404，只有该模型被搁置", () => {
+test("模型级码 → 404 + kept，只有该模型被搁置", () => {
   for (const code of ["model_not_found", "model_unavailable", "unsupported_model"]) {
     const e = normalizeVendorError(400, { code })
     assert.equal(e.status, 404, code)
-    assert.equal(e.signIn, undefined)
+    assert.equal(e.signIn, "kept")
   }
 })
 
@@ -60,5 +60,6 @@ test("stream_required / unsupported_endpoint 各自归一", () => {
 test("403 → 403 kept（分组/白名单/风控不是账号失效）", () => {
   const e = normalizeVendorError(403, { code: "group_forbidden", message: "no group" })
   assert.equal(e.status, 403)
-  assert.equal(e.signIn, undefined)
+  // 403 必须显式 kept：宿主看到 kept 才会保留凭据（不标 expired，也不静默丢账号）
+  assert.equal(e.signIn, "kept")
 })

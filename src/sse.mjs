@@ -5,6 +5,16 @@
 //  · 只把真实 `data:` 当成推进（keepalive 注释行不算），否则上游 ping 会把空闲看门狗喂死。
 //  · data 多行按规范用 "\n" 拼接后再 JSON.parse。
 const BOUNDARY = /\r\n\r\n|\n\n|\r\r/
+const MAX_CARRY_CHARS = 1024 * 1024
+
+export class SSECarryTooLarge extends Error {
+  constructor(size) {
+    super(`未终止 SSE 事件超过 ${MAX_CARRY_CHARS} 字符（${size}）`)
+    this.name = "SSECarryTooLarge"
+    this.status = 413
+    this.code = "sse_carry_too_large"
+  }
+}
 
 export function parseFrame(raw) {
   if (typeof raw !== "string" || raw.trim() === "") return null
@@ -30,7 +40,9 @@ export function parseFrame(raw) {
       json = null
     }
   }
-  return { event, data, json, done: false }
+  // 没有 data: 帧的 event: 行（站点/网关常见 ping）按事件名补一个壳。
+  // 这样 event: message_stop 这类只有事件名的帧也能被聚合器识别。
+  return { event, data, json: json ?? (data ? null : (event ? { type: event } : null)), done: false, unparsed: Boolean(data) && json === null }
 }
 
 export function createSSEParser() {
@@ -41,6 +53,8 @@ export function createSSEParser() {
       if (chunk) buffer += chunk
       const events = []
       for (;;) {
+        // carry 护栏必须在任何 continue / 边界查找之前，防止无换行长行无限膨胀。
+        if (buffer.length > MAX_CARRY_CHARS) throw new SSECarryTooLarge(buffer.length)
         const m = BOUNDARY.exec(buffer)
         if (!m) break
         const raw = buffer.slice(0, m.index)
@@ -52,6 +66,7 @@ export function createSSEParser() {
     },
     /** 流结束时把残余（无空行结尾的最后一帧）吐出来 */
     flush() {
+      if (buffer.length > MAX_CARRY_CHARS) throw new SSECarryTooLarge(buffer.length)
       const rest = buffer
       buffer = ""
       const ev = parseFrame(rest)
@@ -68,6 +83,38 @@ export function isKeepalive(ev) {
   if (!ev) return true
   if (ev.event === "ping" && !ev.data) return true
   if (!ev.data) return true
+  if (ev.done) return true
   const t = ev.json?.type
   return t === "ping" || t === "keepalive"
+}
+
+/** 带内错误帧：error-first，必须在正常字段之前判。 */
+export function errorFromEvent(ev) {
+  if (!ev?.json || typeof ev.json !== "object") return null
+  const d = ev.json
+  if (d.type === "error" && d.error) return d.error
+  if (ev.event === "error" || d.type === "error" || d.event === "error") return d.error ?? d
+  if (d.success === false) return d.error ?? d
+  const code = typeof d.code === "string" ? d.code.toLowerCase() : ""
+  const type = typeof d.type === "string" ? d.type.toLowerCase() : ""
+  const hasText = typeof d.text === "string" && d.text.length > 0
+  const hasOutput = Array.isArray(d.output) && d.output.length > 0
+  const hasContent = Array.isArray(d.content) && d.content.length > 0
+  if (code && /^(auth_|unauthorized|sign_in_expired|invalid_api_key|api_key_required|rate_limit|rate_limited|insufficient_balance|billing|model_not_found|model_unavailable|unsupported_model|stream_required|unsupported_endpoint)/.test(code)) {
+    return d.error ?? d
+  }
+  if (/^(error|authentication_error|rate_limit_error|overloaded_error|insufficient_balance|billing_error)$/.test(type)) return d.error ?? d
+  if (d.type === "error" && (d.error || (!hasText && !hasOutput && !hasContent))) return d.error ?? d
+  return null
+}
+
+/** HTTP 200 + SSE 帧里的非成功状态也要能拿到，供错误归一保留 retry-after 等字段。 */
+export function statusFromEvent(ev, fallback = 200) {
+  const d = ev?.json
+  if (!d || typeof d !== "object") return fallback
+  for (const key of ["status", "http_status", "httpStatus"]) {
+    const v = Number(d[key])
+    if (Number.isInteger(v) && v >= 100 && v <= 599) return v
+  }
+  return fallback
 }

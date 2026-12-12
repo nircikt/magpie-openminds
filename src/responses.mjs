@@ -8,8 +8,13 @@ export function createResponsesAggregator() {
   let created = null
   let completed = null
   let failed = null
+  let incomplete = false
+  let sawCompleted = false
   const textByIndex = new Map()
+  const refusalByIndex = new Map()
   const items = new Map()
+  // content_index 是同一 item 内多个 content part 的区别位；只按 output_index 合并会把多段拼成一段。
+  const partKey = (d) => (Number.isFinite(d.content_index) ? `${d.output_index}:${d.content_index}` : d.output_index)
 
   return {
     get error() {
@@ -32,11 +37,22 @@ export function createResponsesAggregator() {
           break
         case "response.output_text.delta":
           if (Number.isFinite(data.output_index) && typeof data.delta === "string") {
-            textByIndex.set(data.output_index, (textByIndex.get(data.output_index) ?? "") + data.delta)
+            const k = partKey(data)
+            textByIndex.set(k, (textByIndex.get(k) ?? "") + data.delta)
+          }
+          break
+        case "response.refusal.delta":
+          if (Number.isFinite(data.output_index) && typeof data.delta === "string") {
+            const k = partKey(data)
+            refusalByIndex.set(k, (refusalByIndex.get(k) ?? "") + data.delta)
           }
           break
         case "response.completed":
+          if (data.response) completed = data.response
+          sawCompleted = true
+          break
         case "response.incomplete":
+          incomplete = true
           if (data.response) completed = data.response
           break
         case "response.failed":
@@ -51,21 +67,47 @@ export function createResponsesAggregator() {
     },
     result() {
       if (completed) return completed
-      // 没收到 completed：用已有片段拼一个最小可用对象，别让调用方拿到 null
+      // 没收到 completed：用已有片段拼一个最小可用对象，但标记 incomplete，调用方决定是否按失败处理。
       const base = created ?? { id: "resp_openminds", object: "response", status: "completed" }
-      const output = []
-      const indexes = [...new Set([...items.keys(), ...textByIndex.keys()])].sort((a, b) => a - b)
-      for (const idx of indexes) {
-        const item = items.get(idx) ?? { type: "message", role: "assistant" }
-        const text = textByIndex.get(idx)
-        if (typeof text === "string" && text) {
-          output.push({ ...item, content: [{ type: "output_text", text }] })
-        } else {
-          output.push(item)
-        }
+      const outIdx = new Set()
+      const partsByItem = new Map()
+      for (const k of [...textByIndex.keys(), ...refusalByIndex.keys()]) {
+        const [o, c] = String(k).split(":")
+        const oi = Number(o)
+        if (!Number.isFinite(oi)) continue
+        outIdx.add(oi)
+        if (!partsByItem.has(oi)) partsByItem.set(oi, new Map())
+        const ci = c === undefined ? 0 : Number(c)
+        const slot = partsByItem.get(oi).get(ci) ?? {}
+        const t = textByIndex.get(k)
+        const r = refusalByIndex.get(k)
+        if (typeof t === "string" && t) slot.text = t
+        if (typeof r === "string" && r) slot.refusal = r
+        partsByItem.get(oi).set(ci, slot)
       }
-      return { ...base, status: "completed", output }
+      for (const i of items.keys()) if (!outIdx.has(i)) outIdx.add(i)
+      const output = []
+      for (const idx of [...outIdx].sort((a, b) => a - b)) {
+        const item = items.get(idx) ?? { type: "message", role: "assistant" }
+        // 只有 message item 才有 content；function_call / reasoning 等保持原样。
+        if (item.type && item.type !== "message") {
+          output.push(item)
+          continue
+        }
+        const parts = [...(partsByItem.get(idx) ?? new Map()).entries()].sort((a, b) => a[0] - b[0])
+        if (!parts.length) {
+          output.push(item)
+          continue
+        }
+        const content = parts.map(([, p]) =>
+          typeof p.refusal === "string" && p.refusal ? { type: "refusal", refusal: p.refusal } : { type: "output_text", text: p.text ?? "" },
+        )
+        output.push({ ...item, content })
+      }
+      return { ...base, status: incomplete ? "incomplete" : "completed", output }
     },
+    get completed() { return sawCompleted },
+    get incomplete() { return incomplete },
   }
 }
 

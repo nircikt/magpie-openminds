@@ -5,7 +5,7 @@
 //   · POST /v1/messages（Anthropic Messages）与 POST /v1/responses（OpenAI Responses）存在；
 //     POST /v1/chat/completions 被站点主动拒绝（404 + unsupported_endpoint），文案要求改用 Responses。
 //   · 两者都只接受 stream:true，否则回 {"error":{"code":"stream_required"}}。
-//   · GET /v1/models、GET /v1/usage 用同一把 sk- 密钥即可读。
+//   · GET /v1/models 用同一把 sk- 密钥可读；GET /v1/usage 当前 key 分组实测 404 unsupported_endpoint（仍保留兼容映射）。
 //
 // 因此本插件不实现 OpenAI Chat Completions，而是按模型族给宿主指定 npm：
 //   claude / 其它 Anthropic 系 → @ai-sdk/anthropic → {BASE}/messages
@@ -32,8 +32,11 @@ export function sdkFor(id) {
 }
 
 // 静态兜底模型：只在动态目录拉不到时展示。
-// 只放站点自己提示过的 id（gpt-6.1-sol / gpt-6-astra 来自站点 404 文案）与 Anthropic 官方稳定 id；
-// 宁可少放，也不要让下架 id 骗到路由（skill §5 D6）。
+// 只放站点自己提示过的 id（gpt-6.1-sol / gpt-6-astra 来自站点 404 文案）。
+// context/output/image/reasoning 是保守缺省，不是站点 /v1/models 声明的字段；动态目录没给元数据时也按此兜底。
+// 上限只说站点/厂商真报了的值；动态目录里没元数据的 id 用保守下限，绝不按名字编能力（skill §P4.2）。
+export const FLOOR = { context: 32000, output: 8192 }
+
 export const MODEL_DEFS = [
   // 站点实测：当前 key 的分组只暴露这两条 GPT id。
   { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", context: 200000, output: 32000, reasoning: true, image: true },
@@ -45,8 +48,8 @@ export const MODEL_DEFS = [
 export function modelEntry(def, { dynamic = false } = {}) {
   const topToolKey = dynamic ? "toolcall" : "tool_call"
   const upstreamId = def.upstreamId ?? def.id
-  const contextLimit = typeof def.context === "number" ? def.context : 200000
-  const outputLimit = typeof def.output === "number" ? def.output : 32000
+  const contextLimit = typeof def.context === "number" ? def.context : FLOOR.context
+  const outputLimit = typeof def.output === "number" ? def.output : FLOOR.output
   const npm = def.npm ?? sdkFor(def.id)
   const image = def.image === true
   return {
@@ -59,7 +62,8 @@ export function modelEntry(def, { dynamic = false } = {}) {
     attachment: def.attachment ?? image,
     free: def.free === true, // 只认厂商声明，不从 rate 反推
     ...(Number.isFinite(def.rate) ? { rate: def.rate } : {}),
-    cost: def.free ? { input: 0, output: 0 } : def.cost,
+    // cost 没有声明就整键省略（宿主对 undefined 会当对象/null 处理，序列化也不干净）
+    ...(def.free ? { cost: { input: 0, output: 0 } } : def.cost ? { cost: def.cost } : {}),
     capabilities: {
       reasoning: def.reasoning ?? false,
       attachment: def.attachment ?? image,

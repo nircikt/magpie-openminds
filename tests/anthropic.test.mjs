@@ -74,16 +74,19 @@ test("聚合：tool_use 的 partial_json 被解析成对象", () => {
   assert.equal("_initialInput" in msg.content[0], false)
 })
 
-test("聚合：半截 JSON 不炸，input 仍是对象", () => {
+test("聚合：半截 JSON 不炸，input 仍是对象并报不完整", () => {
   const stream = [
     frame("message_start", { type: "message_start", message: { id: "m", model: "c", content: [], usage: {} } }),
     frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t", name: "n", input: {} } }),
     frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"a":' } }),
     frame("content_block_stop", { type: "content_block_stop", index: 0 }),
   ].join("")
-  const block = feedAll(stream).result().content[0]
+  const agg = feedAll(stream)
+  const block = agg.result().content[0]
   assert.deepEqual(block.input, {})
-  assert.equal(block._partialJson, '{"a":')
+  // 新契约：半截工具参数必须显式报错，不把空壳工具当有效调用。
+  assert.ok(agg.error, "半截 JSON 必须留下错误标记")
+  assert.equal(agg.error.type, "api_error")
 })
 
 test("聚合：thinking / signature 增量", () => {

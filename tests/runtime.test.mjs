@@ -9,13 +9,14 @@ function auth(key = KEY) {
   return async () => ({ type: "api", key })
 }
 
+const frame = (event, payload) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`
 const STREAM = [
-  'event: messagetype":"message_start","message":{"id":"msg_rt","model":"claude-sonnet-4-5","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}\n\n',
-  'event: content {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
-  'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"runtime-ok"}}\n\n',
-  'event: content_blocktype":"content_block_stop","index":0}\n\n',
-  'event: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n',
-  'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  frame("message_start", { type: "message_start", message: { id: "msg_rt", model: "claude-sonnet-4-5", role: "assistant", content: [], usage: { input_tokens: 3, output_tokens: 0 } } }),
+  frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+  frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "runtime-ok" } }),
+  frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+  frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+  frame("message_stop", { type: "message_stop" }),
 ].join("")
 
 test("真实入口：config → loader → 强制流式 → 聚合回 message 全链路", async () => {

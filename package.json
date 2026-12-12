@@ -1,6 +1,6 @@
 {
   "name": "magpie-openminds",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "把 OpenMinds 公益站（openminds.one）的 Claude / GPT 模型接入 Magpie：API Key 登录、Anthropic Messages 与 Responses 双协议反代、强制流式、工具调用、额度卡片。",
   "type": "module",
   "main": "./index.mjs",
@@ -29,7 +29,7 @@
   },
   "magpie": {
     "name": "OpenMinds",
-    "maxConcurrency": 2,
+    "maxConcurrency": 1,
     "providers": {
       "openminds": {
         "id": "openminds",
@@ -44,7 +44,8 @@
     }
   },
   "scripts": {
-    "test": "node --test tests/anthropic.test.mjs tests/relay.test.mjs tests/usage.test.mjs tests/catalog.test.mjs tests/contract.test.mjs tests/runtime.test.mjs",
+    "test": "node --test",
+
     "check": "node scripts/check.mjs",
     "verify": "node scripts/verify-release.mjs ."
   }

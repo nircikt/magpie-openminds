@@ -51,7 +51,7 @@ export function createAnthropicAggregator(seed = {}) {
         case "content_block_start": {
           const idx = Number.isFinite(data.index) ? data.index : blocks.size
           const cb = data.content_block ?? {}
-          blocks.set(idx, { ...cb, _json: "", _initialInput: cb.type === "tool_use" ? cb.input : undefined })
+          blocks.set(idx, { ...cb, _json: "", _initialInput: cb.type === "tool_use" ? cb.input : undefined, ...(cb.type === "tool_use" ? { _toolOpen: true } : {}) })
           break
         }
         case "content_block_delta": {
@@ -90,13 +90,12 @@ export function createAnthropicAggregator(seed = {}) {
               try {
                 b.input = JSON.parse(raw)
               } catch {
-                // 半截 JSON：保留原文便于排障，但字段仍要是对象，否则宿主读 input 会炸
-                b.input = {}
-                b._partialJson = raw
+                error = { type: "api_error", message: "工具参数 JSON 不完整" }
               }
             } else {
               b.input = b._initialInput && typeof b._initialInput === "object" ? b._initialInput : {}
             }
+            b._toolOpen = false
           }
           break
         }
@@ -124,12 +123,14 @@ export function createAnthropicAggregator(seed = {}) {
     result() {
       const content = []
       const indexes = [...blocks.keys()].sort((a, b) => a - b)
+      let incompleteTool = false
       for (const idx of indexes) {
         const b = blocks.get(idx)
-        const { _json, _initialInput, ...rest } = b
+        if (b?._toolOpen) incompleteTool = true
+        const { _json, _initialInput, _toolOpen, ...rest } = b
         content.push(rest)
       }
-      return { ...message, content }
+      return { ...message, content, _incompleteTool: incompleteTool }
     },
   }
 }
@@ -163,7 +164,8 @@ export function anthropicMessageToSSE(message) {
         }),
       )
     } else {
-      frames.push(sseFrame("content_block_start", { type: "content_block_start", index, content_block: { ...meta, text: "" } }))
+      // thinking/redacted_thinking 没有 text 字段，别塞空串进去造非法块。
+      frames.push(sseFrame("content_block_start", { type: "content_block_start", index, content_block: { ...meta, ...(block?.type === "text" ? { text: "" } : {}) } }))
       if (typeof text === "string" && text) {
         frames.push(sseFrame("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text } }))
       }

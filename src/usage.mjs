@@ -1,4 +1,4 @@
-// 额度卡片：GET /v1/usage（同一把 sk- 密钥即可读，无需账号登录态）
+// 额度卡片：GET /v1/usage（兼容性映射；当前 key 分组实测 404 unsupported_endpoint，调用方按 kept 处理）
 //
 // 站点响应实测形状（源码 internal/handler/gateway_handler.go 的 usageQuotaLimited / usageUnrestricted）：
 //   mode: "quota_limited" | "unrestricted"
@@ -7,7 +7,13 @@
 //   planName / subscription: {daily_usage_usd, daily_limit_usd, weekly_*, monthly_*, expires_at}
 //
 // 铁律：厂商报了 used 就原样给（漏报会把耗尽账号排到队首）；没报就省略，绝不填 0。
+// 读不到 ≠ 账号失效：只有错误体里的码确实是账号级才 expired，其它一律 kept。
+import { isAuthCode, codeOf, parseJsonSafe, readTextBounded } from "./errors.mjs"
+
 const TIMEOUT_MS = 10_000
+const OK_TTL_MS = 30_000
+const FAIL_TTL_MS = 15_000
+const ERR_BYTES = 64 * 1024
 
 function num(v) {
   if (typeof v === "number" && Number.isFinite(v)) return v
@@ -17,6 +23,15 @@ function num(v) {
 
 function windowName(id) {
   return { "5h": "5 小时", "1d": "今日", "7d": "本周" }[id] ?? String(id)
+}
+
+function isoOf(v) {
+  const n = num(v)
+  if (n === null) return typeof v === "string" && v.trim() ? v.trim() : undefined
+  // <1e11 当秒，否则当毫秒
+  const ms = n < 1e11 ? n * 1000 : n
+  const d = new Date(ms)
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString()
 }
 
 export function mapUsage(payload) {
@@ -41,7 +56,7 @@ export function mapUsage(payload) {
       used,
       unit: "USD",
       span: 0,
-      display: remaining !== null ? `余 $${remaining.toFixed(2)}` : undefined,
+      ...(remaining !== null ? { display: `余 $${remaining.toFixed(2)}` } : {}),
     })
   } else if (remaining !== null) {
     // 只有余额、没有额度上限：balance 不参与路由（绝不能写 used:0）
@@ -69,54 +84,77 @@ export function mapUsage(payload) {
       if (l === null || l <= 0) continue
       const w = { name: windowName(rl?.window), limit: l, unit: rl?.unit ?? "USD" }
       if (u !== null) w.used = u
-      if (rl?.reset_at) w.resetsAt = rl.reset_at
-      if (num(rl?.remaining) !== null) w.display = `余 ${num(rl.remaining)}`
+      const resetAt = isoOf(rl?.reset_at)
+      if (resetAt) w.resetsAt = resetAt
+      const rest = num(rl?.remaining)
+      if (rest !== null) w.display = `余 ${rest}`
       windows.push(w)
     }
   }
 
   const out = { windows }
   if (plan) out.plan = plan
-  if (numberSafe(payload.days_until_expiry) !== null) out.until = `${payload.days_until_expiry} 天后到期`
+  const until = isoOf(sub?.expires_at ?? payload.expires_at)
+  if (until) out.until = until
+  else if (num(payload.days_until_expiry) !== null) out.display = `${num(payload.days_until_expiry)} 天后到期`
   return out
 }
 
-function numberSafe(v) {
-  return num(v)
+export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs = TIMEOUT_MS, cache }) {
+  if (!key) return { windows: [] }
+  // 宿主会在一次渲染里连问多次额度：短 TTL + inflight 去重，避免把站点打成 429。
+  const store = cache ?? defaultCache
+  const hit = store.get(key)
+  if (hit && Date.now() - hit.at < (hit.failed ? FAIL_TTL_MS : OK_TTL_MS)) return hit.value
+  const running = store.get(`inflight:${key}`)
+  if (running) return running
+
+  const task = (async () => {
+    const ctrl = new AbortController()
+    const merged = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
+    const timer = setTimeout(() => ctrl.abort(new Error("usage timeout")), timeoutMs)
+    try {
+      const res = await fetchImpl("https://openminds.one/v1/usage", {
+        method: "GET",
+        headers: { authorization: `Bearer ${key}`, "x-api-key": key, "user-agent": userAgent, "accept-encoding": "identity" },
+        signal: merged,
+      })
+      if (!res.ok) {
+        const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000 })
+        const body = parseJsonSafe(text)
+        let msg = `OpenMinds ${res.status}`
+        if (body) msg = body?.error?.message ?? body?.message ?? body?.error ?? msg
+        // 站点可把 /v1/usage 整个关掉（实测 404 unsupported_endpoint：
+        // "This service only supports Codex CLI, Claude Code and Gemini CLI."）。
+        // 额度读不到不是账号失效：只有错误体自己说是账号级才算 expired。
+        const code = body ? codeOf(body) : ""
+        const expired = res.status === 401 && isAuthCode(code)
+        const out = { windows: [], signIn: expired ? "expired" : "kept", error: msg }
+        store.set(key, { at: Date.now(), value: out, failed: true })
+        return out
+      }
+      const text = await readTextBounded(res, { maxBytes: 512 * 1024, timeoutMs })
+      const payload = parseJsonSafe(text)
+      if (!payload) {
+        const out = { windows: [], signIn: "kept", error: "额度接口返回无法解析" }
+        store.set(key, { at: Date.now(), value: out, failed: true })
+        return out
+      }
+      const out = mapUsage(payload)
+      store.set(key, { at: Date.now(), value: out, failed: false })
+      return out
+    } catch (err) {
+      // 网络/超时：读不到额度，账号本身没被判死
+      const out = { windows: [], signIn: "kept", error: String(err?.message ?? err) }
+      store.set(key, { at: Date.now(), value: out, failed: true })
+      return out
+    } finally {
+      clearTimeout(timer)
+      store.delete(`inflight:${key}`)
+    }
+  })()
+  store.set(`inflight:${key}`, task)
+  return task
 }
 
-export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs = TIMEOUT_MS }) {
-  if (!key) return { windows: [] }
-  const ctrl = new AbortController()
-  const merged = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
-  const timer = setTimeout(() => ctrl.abort(new Error("usage timeout")), timeoutMs)
-  try {
-    const res = await fetchImpl("https://openminds.one/v1/usage", {
-      method: "GET",
-      headers: { authorization: `Bearer ${key}`, "x-api-key": key, "user-agent": userAgent, "accept-encoding": "identity" },
-      signal: merged,
-    })
-    if (res.status === 401) return { windows: [], signIn: "expired" }
-    if (!res.ok) {
-      // 站点可把 /v1/usage 整个关掉（实测 404 unsupported_endpoint：
-      // "This service only supports Codex CLI, Claude Code and Gemini CLI."）。
-      // 额度读不到不是账号失效，别标 expired；用 kept + 简洁提示。
-      const text = await res.text().catch(() => "")
-      let msg = `OpenMinds ${res.status}`
-      try {
-        const body = JSON.parse(text)
-        msg = body?.error?.message ?? body?.message ?? msg
-      } catch {
-        /* 非 JSON 错误体用状态码文案 */
-      }
-      return { windows: [], signIn: "kept", error: msg }
-    }
-    const payload = await res.json().catch(() => null)
-    if (!payload) return { windows: [], signIn: "kept", error: "额度接口返回无法解析" }
-    return mapUsage(payload)
-  } catch (err) {
-    return { windows: [], error: String(err?.message ?? err) }
-  } finally {
-    clearTimeout(timer)
-  }
-}
+const defaultCache = new Map()

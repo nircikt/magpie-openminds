@@ -88,16 +88,27 @@ export function isAuthCode(code) {
 }
 
 // 200 但 body 是错误信封（new-api 栈常见）——必须归一，不能当正文
+function retryAfterOf(body) {
+  if (!body || typeof body !== "object") return undefined
+  const raw = body.retry_after ?? body.retryAfter ?? body.error?.retry_after ?? body.error?.retryAfter
+  if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, Math.floor(raw))
+  if (typeof raw === "string" && raw.trim() && Number.isFinite(Number(raw))) return Math.max(0, Math.floor(Number(raw)))
+  return undefined
+}
+
 export function isErrorEnvelope(body) {
   if (!body || typeof body !== "object") return false
   if (Array.isArray(body)) return false
-  if (body.type === "error" && body.error) return true
-  if (body.error && typeof body.error === "object" && (body.error.message || body.error.code)) return true
   const code = codeOf(body)
-  if (!code) return false
-  if (/^(ok|success|0|200)$/i.test(code)) return false
-  // 有 code 且没有模型正常字段 → 当错误
-  return !("content" in body) && !("choices" in body) && !("output" in body) && !("data" in body)
+  const authLike = isAuthCode(code) || /^(rate_limit|rate_limited|insufficient_balance|billing|permission|forbidden)/i.test(code)
+  if (authLike || body.type === "error" || body.success === false || (body.error && typeof body.error === "object" && (body.error.message || body.error.code))) return true
+  if (!code || /^(ok|success|0|200)$/i.test(code)) return false
+  // 空 choices 不给豁免：空数组 + 错误码是典型 200 错误信封（AC9）
+  const meaningful = ("content" in body && body.content != null && (!Array.isArray(body.content) || body.content.length > 0))
+    || ("choices" in body && Array.isArray(body.choices) && body.choices.length > 0)
+    || ("output" in body && body.output != null && (!Array.isArray(body.output) || body.output.length > 0))
+    || ("data" in body && body.data != null && (!Array.isArray(body.data) || body.data.length > 0))
+  return !meaningful
 }
 
 /**
@@ -111,14 +122,28 @@ export function normalizeVendorError(status, body) {
   const lower = code.toLowerCase()
 
   if (status === 401 || isAuthCode(code)) {
+    // 401 也优先看显式业务码：模型/额度文案里带 token 字样不等于账号失效。
+    if (status === 401 && !isAuthCode(code) && !/^http_401$/i.test(lower)) {
+      return { status: 403, code: "forbidden", message: vendorMessage || "无权访问该资源", signIn: "kept" }
+    }
     return { status: 401, code: "sign_in_expired", signIn: "expired", message: vendorMessage || "OpenMinds 密钥无效或已失效，请重新登录" }
   }
-  if (MODEL_CODES.some((re) => re.test(lower))) {
-    return { status: 404, code: "model_unavailable", message: vendorMessage || `模型不可用（${code}）` }
+  if (MODEL_CODES.some((re) => re.test(lower)) || /not available for this group/i.test(vendorMessage)) {
+    return { status: 404, code: "model_unavailable", message: vendorMessage || `模型不可用（${code}）`, signIn: "kept" }
   }
   if (lower === "stream_required") {
-    // 站点只吃流式。插件已强制 stream:true，走到这里说明形态被上游改写，按请求错误报出来便于定位。
+    // 站点准入检查只吃流式；插件已强制 stream:true，走到这里说明形态被上游改写。
     return { status: 400, code: "stream_required", message: vendorMessage || "上游要求流式请求" }
+  }
+  // 200/SSE 带内错误码表：码优先于 HTTP，避免 200 错误信封被打成 502（限流不换号）。
+  if (/^(rate_limit|rate_limited|rate_limit_error|rate_limited_error)/i.test(lower)) {
+    return { status: 429, code: "rate_limited", message: vendorMessage || "请求过于频繁或额度受限", retryAfter: retryAfterOf(body) }
+  }
+  if (/^(overloaded|overloaded_error|server_overloaded)/i.test(lower)) {
+    return { status: 503, code: "upstream_unavailable", message: vendorMessage || "上游过载，请稍后再试" }
+  }
+  if (/^(insufficient_balance|billing|billing_error|credit_balance)/i.test(lower)) {
+    return { status: 402, code: "insufficient_balance", message: vendorMessage || "余额不足" }
   }
   if (lower === "unsupported_endpoint") {
     return { status: 404, code: "unsupported_endpoint", message: vendorMessage || "该站点不支持此端点" }
@@ -127,14 +152,15 @@ export function normalizeVendorError(status, body) {
     return { status: 402, code: "insufficient_balance", message: vendorMessage || "余额不足" }
   }
   if (status === 403) {
-    // 分组/白名单/风控：账号本身没坏，别标 expired（否则整账号下线）
-    return { status: 403, code: lower === `http_403` ? "forbidden" : code, message: vendorMessage || "无权访问该资源（分组或白名单限制）" }
+    // 分组/白名单/端点未开放：账号本身没坏，别标 expired（否则整账号下线）
+    return { status: 403, code: lower === `http_403` ? "forbidden" : code, message: vendorMessage || "无权访问该资源（分组或白名单限制）", signIn: "kept" }
   }
   if (status === 404) {
     return { status: 404, code: "model_unavailable", message: vendorMessage || "模型不存在" }
   }
   if (status === 429) {
-    return { status: 429, code: "rate_limited", message: vendorMessage || "请求过于频繁或额度受限" }
+    const retry = retryAfterOf(body)
+    return { status: 429, code: "rate_limited", message: vendorMessage || "请求过于频繁或额度受限", retryAfter: retry }
   }
   if (status === 408 || status === 504) {
     return { status: 504, code: "timeout", message: vendorMessage || "上游超时" }
@@ -157,7 +183,7 @@ export function errorResponse(status, code, message, headers = {}) {
   }
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers },
+    headers: repackHeaders({ "content-type": "application/json; charset=utf-8", ...headers }),
   })
 }
 
@@ -170,23 +196,86 @@ export function fromApiError(err) {
   return errorResponse(status, err?.code ?? "upstream_error", err?.message ?? "上游错误", headers)
 }
 
+// 超时旋钮：空串/undefined/null 回落默认，0=禁用，上夹 2^31-1（AG6/X4）。
+export function numOption(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  if (n <= 0) return 0
+  return Math.min(Math.floor(n), 2 ** 31 - 1)
+}
+
 /**
- * 有界读取响应体：错误诊断要读，但绝不无限读（X1 教训）。
- * 超过 maxBytes 或超时即截断/中止，返回已读文本。
+ * 有界读取响应体：错误诊断要读，但绝不无限读。
+ * reader 直读 + 总时限 + 单块空闲上限 + maxBytes 真上限；超时/超限一律 cancel，
+ * 返回已经读到的 prefix（让上游 code/message 不丢），不留挂死连接。
  */
-export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5000 } = {}) {
+export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5000, idleMs = 2000 } = {}) {
   if (!res || typeof res.text !== "function") return ""
-  let timer
-  const guard = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(""), timeoutMs)
+  if (!res.body || typeof res.body.getReader !== "function") {
+    let timer
+    const guard = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(""), timeoutMs)
+    })
+    try {
+      const text = await Promise.race([res.text().catch(() => ""), guard])
+      return typeof text === "string" ? text.slice(0, maxBytes) : ""
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  const pieces = []
+  let size = 0
+  let done = false
+  let timeoutTimer
+  const deadline = new Promise((resolve) => {
+    timeoutTimer = setTimeout(() => {
+      if (!done) {
+        void reader.cancel(new Error("readTextBounded timeout")).catch(() => {})
+        resolve("__timeout__")
+      }
+    }, timeoutMs)
   })
   try {
-    const text = await Promise.race([res.text().catch(() => ""), guard])
-    if (typeof text !== "string") return ""
-    return text.length > maxBytes ? text.slice(0, maxBytes) : text
+    for (;;) {
+      let r
+      try {
+        r = await Promise.race([reader.read(), deadline])
+      } catch {
+        break
+      }
+      if (r === "__timeout__" || !r) break
+      if (r.done) break
+      const chunk = r.value
+      size += chunk?.byteLength ?? 0
+      pieces.push(dec.decode(chunk, { stream: true }))
+      if (size >= maxBytes) {
+        void reader.cancel(new Error("readTextBounded too large")).catch(() => {})
+        break
+      }
+    }
+    return pieces.join("").slice(0, maxBytes) + dec.decode()
   } finally {
-    clearTimeout(timer)
+    done = true
+    clearTimeout(timeoutTimer)
+    try {
+      reader.releaseLock?.()
+    } catch {
+      /* 已 cancel 的 reader 释放可失败，忽略 */
+    }
   }
+}
+
+// 重建 Response 时删掉所有压缩/长度头，否则下游会把明文按 gzip 解或按旧 content-length 截断。
+export function repackHeaders(source) {
+  const h = new Headers(source ?? {})
+  h.delete("content-length")
+  h.delete("content-encoding")
+  h.delete("transfer-encoding")
+  h.set("cache-control", "no-store")
+  return h
 }
 
 export function parseJsonSafe(text) {
