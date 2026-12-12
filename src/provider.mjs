@@ -1,0 +1,78 @@
+// provider 事实 + 模型工厂 —— 不放协议细节
+//
+// 站点事实（2026-12-13 实测 openminds.one）：
+//   · 网关基址 /v1，鉴权 header 支持 Authorization: Bearer / x-api-key / x-goog-api-key。
+//   · POST /v1/messages（Anthropic Messages）与 POST /v1/responses（OpenAI Responses）存在；
+//     POST /v1/chat/completions 被站点主动拒绝（404 + unsupported_endpoint），文案要求改用 Responses。
+//   · 两者都只接受 stream:true，否则回 {"error":{"code":"stream_required"}}。
+//   · GET /v1/models、GET /v1/usage 用同一把 sk- 密钥即可读。
+//
+// 因此本插件不实现 OpenAI Chat Completions，而是按模型族给宿主指定 npm：
+//   claude / 其它 Anthropic 系 → @ai-sdk/anthropic → {BASE}/messages
+//   gpt / codex / oN           → @ai-sdk/openai    → {BASE}/responses
+// 站点强制流式的补丁在 src/relay.mjs（强制 stream:true，非流式调用由 SSE 聚合还原）。
+import { createRequire } from "node:module"
+
+export const PROVIDER = "openminds"
+export const PROVIDER_NAME = "OpenMinds" // 只是本插件的 JS 常量，不是 magpie 契约；改名时与 package.json magpie.name 同步
+export const BASE = "https://openminds.one/v1"
+export const SDK_ANTHROPIC = "@ai-sdk/anthropic"
+export const SDK_RESPONSES = "@ai-sdk/openai"
+export const SDK = SDK_ANTHROPIC // provider 级默认协议
+// 图标从 package.json 读，与 magpie.icon 保持一处真源
+export const ICON = createRequire(import.meta.url)("../package.json").magpie.icon
+
+// capabilities.input/output 五类布尔；只写 {text:true} 不算厂商表态，会被 models.dev 投票误判
+export const TEXT_ONLY = { text: true, image: false, audio: false, video: false, pdf: false }
+
+// 协议按模型族决定（站点两条端点互不通用，见文件头）
+export function sdkFor(id) {
+  const name = String(id ?? "")
+  return /^(gpt|codex|o[1-9])/i.test(name) ? SDK_RESPONSES : SDK_ANTHROPIC
+}
+
+// 静态兜底模型：只在动态目录拉不到时展示。
+// 只放站点自己提示过的 id（gpt-6.1-sol / gpt-6-astra 来自站点 404 文案）与 Anthropic 官方稳定 id；
+// 宁可少放，也不要让下架 id 骗到路由（skill §5 D6）。
+export const MODEL_DEFS = [
+  // 站点实测：当前 key 的分组只暴露这两条 GPT id。
+  { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", context: 200000, output: 32000, reasoning: true, image: true },
+  { id: "gpt-6-astra", name: "GPT-6 Astra", context: 200000, output: 32000, reasoning: true, image: true },
+]
+
+// 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移。
+// 上游真正接受的 id 用 api.id 表达；顶层工具字段按位置选 toolcall(动态)/tool_call(静态)。
+export function modelEntry(def, { dynamic = false } = {}) {
+  const topToolKey = dynamic ? "toolcall" : "tool_call"
+  const upstreamId = def.upstreamId ?? def.id
+  const contextLimit = typeof def.context === "number" ? def.context : 200000
+  const outputLimit = typeof def.output === "number" ? def.output : 32000
+  const npm = def.npm ?? sdkFor(def.id)
+  const image = def.image === true
+  return {
+    id: def.id,
+    name: def.name ?? def.id,
+    api: { id: upstreamId, url: def.url ?? BASE, npm },
+    status: "active",
+    limit: { context: contextLimit, output: outputLimit },
+    [topToolKey]: def.toolcall ?? true,
+    attachment: def.attachment ?? image,
+    free: def.free === true, // 只认厂商声明，不从 rate 反推
+    ...(Number.isFinite(def.rate) ? { rate: def.rate } : {}),
+    cost: def.free ? { input: 0, output: 0 } : def.cost,
+    capabilities: {
+      reasoning: def.reasoning ?? false,
+      attachment: def.attachment ?? image,
+      toolcall: def.toolcall ?? true, // capabilities 内恒为 toolcall
+      input: { ...TEXT_ONLY, image, pdf: false, ...(def.inputCaps ?? {}) },
+      output: { ...TEXT_ONLY, image: false, ...(def.outputCaps ?? {}) },
+    },
+    modalities: {
+      input: image ? ["text", "image"] : ["text"],
+      output: ["text"],
+    },
+  }
+}
+
+export const modelsForConfig = () => Object.fromEntries(MODEL_DEFS.map((d) => [d.id, modelEntry(d)]))
+export const modelsForProvider = () => Object.fromEntries(MODEL_DEFS.map((d) => [d.id, modelEntry(d, { dynamic: true })]))
