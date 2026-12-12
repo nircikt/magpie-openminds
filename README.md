@@ -17,8 +17,11 @@
 
 ```powershell
 magpie plugin add github:nircikt/magpie-openminds
+magpie plugin login openminds api     # 粘贴站点 key（也可在 GUI 插件卡片里登录）
 magpie provider on openminds
 ```
+
+> 先登录、后 `provider on`。magpie 的 `providers`/`provider on` 只列「有账号」的 provider，未登录时会报 `no provider "openminds"`（工作区 KNOWN_ISSUES 陷阱 #70）。
 
 ## 登录
 
