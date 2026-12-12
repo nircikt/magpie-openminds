@@ -9,7 +9,7 @@
 // 铁律：厂商报了 used 就原样给（漏报会把耗尽账号排到队首）；没报就省略，绝不填 0。
 // 读不到 ≠ 账号失效：只有错误体里的码确实是账号级才 expired，其它一律 kept。
 // HTTP 200 也可能是错误信封（new-api 栈常态）：必须归一，不能当成功缓存 60s。
-import { isAuthCode, codeOf, parseJsonSafe, readTextBounded, isErrorEnvelope, normalizeVendorError } from "./errors.mjs"
+import { parseJsonSafe, readTextBounded, isErrorEnvelope, normalizeVendorError } from "./errors.mjs"
 
 const TIMEOUT_MS = 10_000
 // 契约：成功结果可以长缓存（宿主一次渲染会连问多次），失败要短缓存（否则站点恢复后卡片还空着）。
@@ -19,7 +19,10 @@ const ERR_BYTES = 64 * 1024
 
 function num(v) {
   if (typeof v === "number" && Number.isFinite(v)) return v
-  if (typeof v === "string" && v.trim() && Number.isFinite(Number(v))) return Number(v)
+  if (typeof v === "string" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(v.trim())) {
+    const n = Number(v.trim())
+    if (Number.isFinite(n)) return n
+  }
   return null
 }
 
@@ -140,7 +143,8 @@ export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs =
   if (!key) return { windows: [] }
   if (signal?.aborted) return cancelledResult() // preabort：不发上游请求
   const store = cache ?? defaultCache
-  const ikey = `inflight:${key}`
+  // Symbol 与任意字符串 key（包括字面量 "inflight:…"）处于不同命名空间，账号键不能撞上内部任务元数据。
+  const ikey = Symbol.for(`magpie.openminds.usage.inflight:${key}`)
   const hit = store.get(key)
   if (!force && hit && Date.now() - hit.at < (hit.failed ? FAIL_TTL_MS : OK_TTL_MS)) return cloneUsage(hit.value)
   let entry = store.get(ikey)
@@ -171,14 +175,15 @@ function startUsageTask({ fetchImpl, key, userAgent, timeoutMs, store }) {
     if (!res.ok) {
       const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000, signal: ctrl.signal })
       const body = parseJsonSafe(text)
-      let msg = `OpenMinds ${res.status}`
-      if (body) msg = body?.error?.message ?? body?.message ?? (typeof body?.error === "string" ? body.error : msg)
-      const code = body ? codeOf(body) : ""
-      const expired = res.status === 401 && isAuthCode(code)
-      const retryAfter = res.headers.get("retry-after")
-      const transient = res.status === 429 || res.status >= 500
+      // HTTP 错误与 200 信封共用同一归一器，避免 403 + AUTH_UNAUTHORIZED 被误判 kept。
+      const norm = normalizeVendorError(res.status, body)
+      // 裸 401 没有账号级业务码时属于不确定态，不能据此踢掉仍可能有效的静态 key。
+      const explicitAuth = body && (body.code || body.error?.code || body.error?.type || body.type === "error")
+      const expired = norm.signIn === "expired" && (res.status !== 401 || explicitAuth)
+      const retryAfter = norm.retryAfter ?? res.headers.get("retry-after")
+      const transient = norm.status === 429 || norm.status >= 500
       const suffix = transient && retryAfter ? `（${retryAfter}s 后可重试）` : ""
-      return { windows: [], signIn: expired ? "expired" : "kept", error: msg + suffix, __failed: true }
+      return { windows: [], signIn: expired ? "expired" : "kept", error: norm.message + suffix, __failed: true }
     }
     const text = await readTextBounded(res, { maxBytes: 512 * 1024, timeoutMs, signal: ctrl.signal })
     const payload = parseJsonSafe(text)

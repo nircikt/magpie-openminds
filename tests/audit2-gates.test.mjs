@@ -9,6 +9,13 @@ import { spawnSync } from "node:child_process"
 import { validateSVGIcon } from "../scripts/svg-check.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+// The fixture tree omits this file, so lower its copied gate floor by these 9 tests.
+const META_TEST_COUNT = 9
+const gateSource = await readFile(path.join(root, "scripts/gate-tests.mjs"), "utf8")
+const baselineMatch = gateSource.match(/^const MIN_TESTS = (\d+)$/m)
+assert.ok(baselineMatch, "the real gate must declare its numeric baseline")
+const mainBaseline = Number(baselineMatch[1])
+const copiedBaseline = mainBaseline - META_TEST_COUNT
 const cleanEnv = () => {
   const env = { ...process.env }
   delete env.NODE_TEST_CONTEXT
@@ -27,7 +34,18 @@ async function withCopy(fn) {
       else if (entry.isFile()) await copyFile(source, target)
     }
   }
-  try { await copy(root, dir); return await fn(dir) }
+  try {
+    await copy(root, dir)
+    const copiedGate = path.join(dir, "scripts/gate-tests.mjs")
+    const copiedSource = await readFile(copiedGate, "utf8")
+    const adjustedSource = copiedSource.replace(
+      /^const MIN_TESTS = \d+$/m,
+      `const MIN_TESTS = ${copiedBaseline}`,
+    )
+    assert.notEqual(adjustedSource, copiedSource, "the fixture gate baseline must be adjusted")
+    await writeFile(copiedGate, adjustedSource)
+    return await fn(dir)
+  }
   finally {
     const names = await readdir(dir)
     console.log(`cleanup temp tree: ${path.basename(dir)} (${names.join(", ")})`)
@@ -58,7 +76,7 @@ test("required test file deletion must make the real gate fail even if test coun
       'import test from "node:test"\n' + Array.from({ length: 20 }, (_, i) => `test("padding ${i}", () => {})`).join("\n"))
     const result = run(dir, "scripts/gate-tests.mjs")
     assert.match(result.output, /缺少测试文件 tests\/errors\.test\.mjs/)
-    assert.match(result.output, /运行测试条数 \d+ ≥ 基线 182/)
+    assert.match(result.output, new RegExp(`运行测试条数 \\d+ ≥ 基线 ${copiedBaseline}`))
     assert.match(result.output, /ℹ fail 0/)
     console.log(result.output.split(/\r?\n/).filter((line) => /缺少测试文件|ℹ tests|ℹ pass|ℹ fail|测试门禁通过/.test(line)).join("\n"))
     assert.notEqual(result.status, 0, "required-file failure was printed but discarded from final exit code")
@@ -68,7 +86,7 @@ test("required test file deletion must make the real gate fail even if test coun
 test("the real gate fails when a successful child omits its pass summary", async () => {
   await withCopy(async (dir) => {
     const hook = path.join(dir, "fixture-summary.cjs")
-    await writeFile(hook, `const cp = require('node:child_process');\ncp.spawnSync = () => ({status:0,stdout:'\\u2139 tests 182\\n\\u2139 fail 0\\n',stderr:''});\nrequire('node:module').syncBuiltinESMExports();\n`)
+    await writeFile(hook, `const cp = require('node:child_process');\ncp.spawnSync = () => ({status:0,stdout:'\\u2139 tests ${copiedBaseline}\\n\\u2139 fail 0\\n',stderr:''});\nrequire('node:module').syncBuiltinESMExports();\n`)
     const result = run(dir, "scripts/gate-tests.mjs", [], {
       env: { ...cleanEnv(), NODE_OPTIONS: `--require=${JSON.stringify(hook)}` },
     })

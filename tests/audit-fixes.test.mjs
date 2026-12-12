@@ -154,8 +154,8 @@ test("带内错误早退时 cancel 上游 reader（不再继续吃配额）", as
 })
 
 // ── 7. carry 溢出映射 413（不是 502 aggregate_failed）────────────────────
-test("SSE carry 超 1MiB → 413 sse_carry_too_large", async () => {
-  const huge = `data: ${"x".repeat(1024 * 1024 + 10)}`
+test("SSE carry 超 4MiB → 413 sse_carry_too_large", async () => {
+  const huge = `data: ${"x".repeat(4 * 1024 * 1024 - 3)}`
   const { relay } = makeRelay(() => sse(huge))
   const res = await relay(`${BASE}/messages`, { method: "POST", body: JSON.stringify({ model: "gpt-6.1-sol" }) })
   assert.equal(res.status, 413)
@@ -321,7 +321,7 @@ test("聚合途中宿主取消 → 499，且上游 reader 被 cancel", async () 
     cancel() {
       cancelled = true
     },
-  })
+  }, { highWaterMark: 0 }) // HWM=0：pull 只在真正 read 时触发，模拟「聚合途中」取消而非构造期预取消
   const { relay } = makeRelay(() => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }))
   const res = await relay(`${BASE}/messages`, { method: "POST", body: JSON.stringify({ model: "gpt-6.1-sol" }), signal: ctrl.signal })
   assert.equal(res.status, 499)

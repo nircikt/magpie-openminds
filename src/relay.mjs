@@ -60,7 +60,8 @@ function withIdle(promise, idleMs, label) {
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer))
 }
 
-async function bodyToText(body) {
+async function bodyToText(body, signal) {
+  if (signal?.aborted) throw new ApiError(499, "cancelled", "请求已取消")
   if (body === undefined || body === null) return ""
   if (typeof body === "string") {
     // 字符串是最常见形态：必须在这里就拦，否则超限请求会整包上送（浪费上游配额与本机内存）。
@@ -77,36 +78,58 @@ async function bodyToText(body) {
     const dec = new TextDecoder()
     let out = ""
     let size = 0
-    for (;;) {
-      const r = await reader.read()
-      if (r.done) break
-      size += r.value?.byteLength ?? 0
-      if (size > MAX_BODY_BYTES) {
-        void reader.cancel(new Error("request body too large")).catch(() => {})
-        throw new ApiError(413, "request_too_large", "请求体过大")
+    let onAbort
+    const abortP = signal ? new Promise((_, reject) => {
+      onAbort = () => reject(new ApiError(499, "cancelled", "请求已取消"))
+      signal.addEventListener("abort", onAbort, { once: true })
+    }) : null
+    try {
+      for (;;) {
+        const r = abortP ? await Promise.race([reader.read(), abortP]) : await reader.read()
+        if (r.done) break
+        size += r.value?.byteLength ?? 0
+        if (size > MAX_BODY_BYTES) {
+          void reader.cancel(new Error("request body too large")).catch(() => {})
+          throw new ApiError(413, "request_too_large", "请求体过大")
+        }
+        out += dec.decode(r.value, { stream: true })
       }
-      out += dec.decode(r.value, { stream: true })
+      return out + dec.decode()
+    } catch (err) {
+      void reader.cancel(err).catch(() => {})
+      throw err
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort)
+      try { reader.releaseLock() } catch { /* cancelled stream */ }
     }
-    return out + dec.decode()
   }
   if (typeof body === "object" && typeof body.toString === "function") return String(body)
   return ""
 }
 
 // SSE 透传：保留原始字节，只在空闲过久时掐断，避免宿主的请求永远挂着
-function passthrough(res, idleMs) {
+function passthrough(res, idleMs, signal) {
   if (!res.body) return res
   const reader = res.body.getReader()
+  let onAbort
+  const abortP = signal ? new Promise((_, reject) => {
+    onAbort = () => reject(new ApiError(499, "cancelled", "请求已取消"))
+    signal.addEventListener("abort", onAbort, { once: true })
+  }) : null
   const stream = new ReadableStream({
     async pull(controller) {
       try {
-        const r = await withIdle(reader.read(), idleMs, "上游流")
+        if (signal?.aborted) throw new ApiError(499, "cancelled", "请求已取消")
+        const r = await withIdle(abortP ? Promise.race([reader.read(), abortP]) : reader.read(), idleMs, "上游流")
+        if (signal?.aborted) throw new ApiError(499, "cancelled", "请求已取消")
         if (r.done) {
+          if (onAbort) signal.removeEventListener("abort", onAbort)
           controller.close()
           return
         }
         controller.enqueue(r.value)
       } catch (err) {
+        if (onAbort) signal.removeEventListener("abort", onAbort)
         try {
           await reader.cancel(err)
         } catch {
@@ -116,6 +139,7 @@ function passthrough(res, idleMs) {
       }
     },
     cancel(reason) {
+      if (onAbort) signal.removeEventListener("abort", onAbort)
       return reader.cancel(reason).catch(() => {})
     },
   })
@@ -129,6 +153,11 @@ async function collectStream(res, { protocol, idleMs, model, signal, log = () =>
   const parser = createSSEParser()
   const agg = protocol === "responses" ? createResponsesAggregator() : createAnthropicAggregator({ model })
   const dec = new TextDecoder()
+  let onAbort
+  const abortP = signal ? new Promise((_, reject) => {
+    onAbort = () => reject(new ApiError(499, "cancelled", "请求已取消"))
+    signal.addEventListener("abort", onAbort, { once: true })
+  }) : null
   let bytes = 0
   let lastProgress = Date.now()
   let unparsed = 0
@@ -139,11 +168,12 @@ async function collectStream(res, { protocol, idleMs, model, signal, log = () =>
       if (signal?.aborted) throw new ApiError(499, "cancelled", "请求已取消")
       let r
       try {
-        r = await withIdle(reader.read(), idleMs, "上游流")
+        r = await withIdle(abortP ? Promise.race([reader.read(), abortP]) : reader.read(), idleMs, "上游流")
+        if (signal?.aborted) throw new ApiError(499, "cancelled", "请求已取消")
       } catch (err) {
         // 真实 undici 语义：abort 落在挂起的 body.read() 上时直接以 AbortError 拒绝；
         // 必须在异常落点就归 499，不能等循环顶部，否则取消会被误记成 502 aggregate_failed。
-        // 只认结构化取消信号；；上游错误文案里带 "aborted" 字样（如服务端主动断流）不是用户取消。
+        // Only structured cancellation counts; upstream messages containing "aborted" do not.
         if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
           throw new ApiError(499, "cancelled", "请求已取消")
         }
@@ -151,7 +181,9 @@ async function collectStream(res, { protocol, idleMs, model, signal, log = () =>
       }
       if (r.done) break
       bytes += r.value?.byteLength ?? 0
-      if (bytes > MAX_JSON_BYTES) {
+      // SSE 单帧/未终止行有自己的 4 MiB 护栏；这里给换行和事件壳留出余量，
+      // 避免合法 4 MiB data 帧先被总流上限误杀成 response_too_large。
+      if (bytes > MAX_JSON_BYTES + 64 * 1024) {
         throw new ApiError(413, "response_too_large", "上游响应过大，已中止聚合")
       }
       const text = dec.decode(r.value, { stream: true })
@@ -190,6 +222,7 @@ async function collectStream(res, { protocol, idleMs, model, signal, log = () =>
     }
     ok = true
   } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort)
     if (!ok) {
       // 早退（错误/超限/僵死）必须 cancel 上游 body，否则连接与站点配额继续被吃掉。
       try {
@@ -244,6 +277,7 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
     const url = typeof input === "string" ? input : input?.url ?? String(input)
     const method = String(init?.method ?? input?.method ?? "GET").toUpperCase()
     const signal = init?.signal ?? (input && typeof input === "object" ? input.signal : undefined)
+    if (signal?.aborted) return errorResponse(499, "cancelled", "请求已取消")
     const path = pathOf(url)
 
     let auth
@@ -301,7 +335,7 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
     let clientWantedStream = false
     if (method !== "GET" && method !== "HEAD") {
       try {
-        bodyText = await bodyToText(init?.body ?? (input && typeof input === "object" ? input.body : undefined))
+        bodyText = await bodyToText(init?.body ?? (input && typeof input === "object" ? input.body : undefined), signal)
       } catch (err) {
         // 请求体过大要回 Response（413），不能把异常抛给宿主（宿主会把 reject 当插件崩）。
         if (err instanceof ApiError) return errorResponse(err.status, err.code, err.message)
@@ -342,35 +376,37 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
       return errorResponse(503, "network_error", `连接 openminds.one 失败：${err?.message ?? err}`)
     }
 
-    if (!res.ok) {
-      // 304 Not Modified / 204 No Content 是正常语义，不是错误（/v1/models 支持 ETag）。
-      if (res.status === 304 || res.status === 204) return passthrough(res, idle)
-      const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000 })
-      const body = parseJsonSafe(text)
-      const norm = normalizeVendorError(res.status, body)
-      log(`upstream ${res.status} ${norm.code}`)
-      return errorResponse(norm.status, norm.code, norm.message, errorHeaders(norm, res.headers))
-    }
-
-    const protocol = isResponses ? "responses" : "messages"
-    const contentType = (res.headers.get("content-type") ?? "").toLowerCase()
-    const isSSE = contentType.includes("text/event-stream")
-
-    // GET /models 之类：非错误 JSON 原样转发（不再无谓 parse+stringify），只拦 200 错误信封
-    if (method === "GET" || method === "HEAD" || isCountTokens) {
-      const text = await readTextBounded(res, { maxBytes: MAX_JSON_BYTES, timeoutMs: 15_000 })
-      const body = parseJsonSafe(text)
-      if (body && isErrorEnvelope(body) && !Array.isArray(body.data) && !Array.isArray(body.models)) {
+    try {
+      if (!res.ok) {
+        // 304 Not Modified / 204 No Content 是正常语义，不是错误（/v1/models 支持 ETag）。
+        if (res.status === 304 || res.status === 204) return passthrough(res, idle, signal)
+        const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000, signal })
+        const body = parseJsonSafe(text)
         const norm = normalizeVendorError(res.status, body)
+        log(`upstream ${res.status} ${norm.code}`)
         return errorResponse(norm.status, norm.code, norm.message, errorHeaders(norm, res.headers))
       }
-      if (body && (method !== "HEAD") && (contentType.includes("application/json") || /^\s*[{[]/.test(text))) return jsonResponse(body, res.status)
-      if (method === "HEAD" || res.status === 204 || res.status === 304) return res
-      return errorResponse(502, "invalid_upstream_body", "上游返回了无法解析的响应体")
-    }
+
+      const protocol = isResponses ? "responses" : "messages"
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase()
+      const isSSE = contentType.includes("text/event-stream")
+
+      if (res.status === 204 || res.status === 304) return passthrough(res, idle, signal)
+      // GET /models: valid JSON passes through; empty arrays never exempt error envelopes.
+      if (method === "GET" || method === "HEAD" || isCountTokens) {
+        if (method === "HEAD") return passthrough(res, idle, signal)
+        const text = await readTextBounded(res, { maxBytes: MAX_JSON_BYTES, timeoutMs: 15_000, signal })
+        const body = parseJsonSafe(text)
+        if (body && isErrorEnvelope(body)) {
+          const norm = normalizeVendorError(res.status, body)
+          return errorResponse(norm.status, norm.code, norm.message, errorHeaders(norm, res.headers))
+        }
+        if (body && (contentType.includes("application/json") || /^\s*[{[]/.test(text))) return jsonResponse(body, res.status)
+        return errorResponse(502, "invalid_upstream_body", "上游返回了无法解析的响应体")
+      }
 
     if (isSSE) {
-      if (clientWantedStream) return passthrough(res, idle)
+      if (clientWantedStream) return passthrough(res, idle, signal)
       try {
         const model = typeof parsedBody?.model === "string" ? parsedBody.model : ""
         const result = await collectStream(res, { protocol: protocol, idleMs: idle, model, signal, log })
@@ -390,7 +426,7 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
     }
 
     // 非 SSE：可能是 JSON 错误信封，也可能是上游无视 stream:true 直接给了整包
-    const text = await readTextBounded(res, { maxBytes: MAX_JSON_BYTES, timeoutMs: 15_000 })
+    const text = await readTextBounded(res, { maxBytes: MAX_JSON_BYTES, timeoutMs: 15_000, signal })
     let payload = parseJsonSafe(text)
     if (!payload && /^\s*(?:event|data|id|retry):/m.test(text)) {
       // content-type 被网关改成 text/plain 的 SSE：仍按 SSE 聚合，别当坏 JSON 丢掉整段回答。
@@ -418,6 +454,12 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
     if (clientWantedStream) {
       return sseResponse(protocol === "responses" ? responsesToSSE(payload) : anthropicMessageToSSE(payload))
     }
-    return jsonResponse(payload, res.status)
+      return jsonResponse(payload, res.status)
+    } catch (err) {
+      if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR" || err?.status === 499) {
+        return errorResponse(499, "cancelled", "请求已取消")
+      }
+      throw err
+    }
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "magpie-openminds",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "把 OpenMinds 公益站（openminds.one）的 Claude / GPT 模型接入 Magpie：API Key 登录、Anthropic Messages 与 Responses 双协议反代、强制流式、工具调用、额度卡片。",
   "type": "module",
   "main": "./index.mjs",

@@ -12,11 +12,11 @@ const { readUsage } = await import(src("usage.mjs"))
 
 // ---------- SSE carry：按 UTF-8 字节算，不是按字符 ----------
 
-test("SSE carry：350k 中文（>1MiB 字节但 <1MiB 字符）必须被 413 拦住", () => {
+test("SSE carry：1.4M 中文（>4MiB 字节但 <4MiB 字符）必须被 413 拦住", () => {
   const parser = createSSEParser()
-  const huge = "测".repeat(350_000) // 1,050,000 字节 / 350,000 字
-  assert.ok(huge.length < 1024 * 1024, "前提：字符数小于 1MiB")
-  assert.ok(Buffer.byteLength(huge, "utf8") > 1024 * 1024, "前提：字节数大于 1MiB")
+  const huge = "测".repeat(1_400_000) // 4,200,000 字节 / 1,400,000 字
+  assert.ok(huge.length < 4 * 1024 * 1024, "前提：字符数小于 4MiB")
+  assert.ok(Buffer.byteLength(huge, "utf8") > 4 * 1024 * 1024, "前提：字节数大于 4MiB")
   assert.throws(
     () => parser.push(`data: ${huge}`), // 没有 \n\n，永不终止 → 全部进 carry
     (err) => {

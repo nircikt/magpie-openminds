@@ -39,7 +39,7 @@ key 存在 Magpie 原有的 plugin-auth 里，按 provider id `openminds` 隔离
 
 ## 可调参数
 
-三个环境变量都可选，不设就走默认值；设了非法值（0 / NaN / 负数）会被忽略而不是把插件搞坏。
+三个环境变量都可选，不设就走默认值；`OPENMINDS_IDLE_MS` 的非正数关闭空闲看门狗，布尔、数组或非十进制输入回退默认值。`OPENMINDS_CONTEXT` / `OPENMINDS_OUTPUT` 的 0、负数及非法数值被忽略。
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
@@ -51,14 +51,14 @@ key 存在 Magpie 原有的 plugin-auth 里，按 provider id `openminds` 隔离
 
 | 现象 | 原因与处理 |
 |---|---|
-| `sign_in_expired` / 401 | key 错、被禁用、过期或额度耗尽；去 `/keys` 页检查状态并重新登录 |
+| `sign_in_expired` / 401 | 上游明确判定 key 无效、被禁用或过期时才标记重新登录；额度限制通常按 402/429 或额度接口错误呈现，不会仅因额度文案就判 key 失效。去 `/keys` 检查 key 与额度状态 |
 | `sign_in_required` / 401 | 还没填 key；插件不会用空 key 去撞站点 |
 | 503 `credential_unavailable` | Magpie 自己读凭据失败（宿主侧瞬态）；插件特意不返回 401，避免把你踢下线，重试即可 |
 | 403 `permission_error` | key 所在**分组**不放行该端点（实测当前分组禁用 `/v1/messages`）。这是站内权限，不是账号失效，插件回 `signIn: kept` |
 | 额度卡片没有数字 | 站点关了 `/v1/usage`；这是站点行为，不影响聊天 |
 | 404 `model_unavailable` | 模型不在你的分组白名单里；换站内可用模型或调整 key 分组 |
 | 400 `stream_required` | 站点准入检查只接受流式；插件正常路径会自动把请求改成 `stream:true`；若仍出现，说明请求绕过了 relay 或插件版本过旧 |
-| 413 `request_too_large` / `response_too_large` / `sse_carry_too_large` | 请求体 > 16 MiB、响应 > 4 MiB，或上游单个未终止 SSE 事件 > 1 MiB（按 UTF-8 字节算）；缩小输入或让提示词分段 |
+| 413 `request_too_large` / `response_too_large` / `sse_carry_too_large` | 请求体 > 16 MiB；非流式 SSE 聚合总量 > 4 MiB + 64 KiB（含事件壳余量），或解析器单行/帧数据 > 4 MiB（UTF-8 字节）。流式透传不做聚合大小检查；缩小输入或分段请求 |
 | 499 `cancelled` | 你（或宿主）主动取消了请求，属正常结束，不是故障 |
 | 504 `idle_timeout` | 上游连心跳都不发；调大 `OPENMINDS_IDLE_MS` 或换网络 |
 | 504 `incomplete_stream` / `incomplete_tool_call` | 上游流被截断且没给终局事件；重试。插件宁可报错也不返回半截回答 |
@@ -76,7 +76,7 @@ node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 ```
 
 > PowerShell 与 cmd 都不会展开 `tests/*.test.mjs`，所以不要用 `node --test tests/*.test.mjs` 当门禁命令；CI 与本地都走 `npm test`。
-> `node --test` 自身对「空目录 / 删掉整份测试文件」都返回 0，因此门禁必须核对**运行条数**（基线 182）与必需文件清单——`npm test` 已经这么做了。
+`node --test` 自身对「空目录 / 删掉整份测试文件」都返回 0，因此主门禁核对**运行条数**（当前基线 251）与必需文件清单；门禁元测试运行隔离副本时，会从副本基线中扣除被排除的 9 条元测试，避免把副本自身排除误报成回归。
 
 测试分层：
 
@@ -90,7 +90,8 @@ node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 | `tests/redfix.test.mjs` | 红队复核轮：坏帧容错、completed 空壳回填、挂起 read 上的 abort、带内 8 类错误码表、content-type 漂移、`used` 百分比、目录/额度取消隔离 |
 | `tests/audit2-cache.test.mjs` | 第二轮：200 错误信封（额度/目录）、单飞取消隔离、硬 deadline、迟到 body cancel、preabort 零上游、TimeoutError 失败 TTL、原型键、坏日期、缓存克隆隔离 |
 | `tests/audit2-stream.test.mjs` | 第二轮：reasoning/message 壳保正文、partial completed 回填、UTF-8 跨分片、flush-once、工具参数 delta、JSON 与 SSE 往返 |
-| `tests/audit2-gates.test.mjs` | 第二轮门禁元测试：真实门禁副本正控/删除/pass 摘要缺失/伪造摘要/失败传播、SVG 真入口与解析矩阵、verify-release 装机字节指纹双分支 |
+| `tests/audit2-gates.test.mjs` | 第二轮门禁元测试：真实门禁副本正控/删除/pass 摘要缺失/伪造摘要/失败传播、SVG 真入口与解析矩阵、verify-release 装机字节指纹双分支；副本基线按元测试数动态下调 |
+| `tests/audit3.test.mjs` | 第三轮审计：HEAD/取消与流读取、SSE BOM/错误归类/大帧边界、usage 信封/并发键/数值校验、Responses 索引与终局事件、超时参数和取消传播 |
 
 源码结构：`index.mjs`（装配）→ `src/provider.mjs`（模型与协议分叉）→ `src/relay.mjs`（强制流式与错误归一）→ `src/{anthropic,responses,sse}.mjs`（SSE 聚合）→ `src/{catalog,usage,errors}.mjs`（目录/额度/错误）。
 

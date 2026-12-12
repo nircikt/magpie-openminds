@@ -4,6 +4,11 @@
 // {"id":"resp_...","output":[...],"usage":{...}} 这种 Responses 对象。
 // Responses 流的好处是终局事件 response.completed 自带完整对象，聚合以它为准。
 
+const MAX_OUTPUT_INDEX = 4096
+const MAX_CONTENT_INDEX = 4096
+const outputIndex = (v) => Number.isInteger(v) && v >= 0 && v < MAX_OUTPUT_INDEX ? v : undefined
+const contentIndex = (v) => v === undefined || (Number.isInteger(v) && v >= 0 && v < MAX_CONTENT_INDEX) ? (v ?? 0) : undefined
+
 export function createResponsesAggregator() {
   let created = null
   let completed = null
@@ -15,7 +20,10 @@ export function createResponsesAggregator() {
   const items = new Map()
   const argumentsByIndex = new Map()
   // content_index 是同一 item 内多个 content part 的区别位；只按 output_index 合并会把多段拼成一段。
-  const partKey = (d) => `${Number(d.output_index) ?? d.output_index}:${Number.isFinite(d.content_index) ? d.content_index : 0}`
+  const partKey = (d) => {
+    const o = outputIndex(d.output_index), c = contentIndex(d.content_index)
+    return o === undefined || c === undefined ? undefined : `${o}:${c}`
+  }
 
   return {
     get error() {
@@ -30,38 +38,64 @@ export function createResponsesAggregator() {
         case "response.in_progress":
           if (data.response && !created) created = data.response
           break
-        case "response.output_item.added":
-          if (Number.isFinite(data.output_index)) items.set(data.output_index, data.item ?? {})
+        case "response.output_item.added": {
+          const idx = outputIndex(data.output_index)
+          if (idx !== undefined) items.set(idx, data.item ?? {})
           break
-        case "response.output_item.done":
-          if (Number.isFinite(data.output_index)) items.set(data.output_index, data.item ?? {})
+        }
+        case "response.output_item.done": {
+          const idx = outputIndex(data.output_index)
+          if (idx !== undefined) items.set(idx, data.item ?? {})
           break
+        }
+        case "response.output_text.done": {
+          const k = partKey(data)
+          if (k !== undefined && typeof data.text === "string" && !textByIndex.has(k)) textByIndex.set(k, data.text)
+          break
+        }
+        case "response.refusal.done": {
+          const k = partKey(data)
+          if (k !== undefined && typeof data.refusal === "string" && !refusalByIndex.has(k)) refusalByIndex.set(k, data.refusal)
+          break
+        }
+        case "response.content_part.done": {
+          const k = partKey(data), part = data.part
+          if (k !== undefined && part && typeof part === "object") {
+            if (typeof part.text === "string" && !textByIndex.has(k)) textByIndex.set(k, part.text)
+            if (typeof part.refusal === "string" && !refusalByIndex.has(k)) refusalByIndex.set(k, part.refusal)
+          }
+          break
+        }
         case "response.output_text.delta":
-          if (Number.isFinite(data.output_index) && typeof data.delta === "string") {
+          if (outputIndex(data.output_index) !== undefined && typeof data.delta === "string") {
             const k = partKey(data)
-            textByIndex.set(k, (textByIndex.get(k) ?? "") + data.delta)
+            if (k !== undefined) textByIndex.set(k, (textByIndex.get(k) ?? "") + data.delta)
           }
           break
         case "response.refusal.delta":
-          if (Number.isFinite(data.output_index) && typeof data.delta === "string") {
+          if (outputIndex(data.output_index) !== undefined && typeof data.delta === "string") {
             const k = partKey(data)
-            refusalByIndex.set(k, (refusalByIndex.get(k) ?? "") + data.delta)
+            if (k !== undefined) refusalByIndex.set(k, (refusalByIndex.get(k) ?? "") + data.delta)
           }
           break
-        case "response.function_call_arguments.delta":
-          if (Number.isFinite(data.output_index) && typeof data.delta === "string") {
-            const k = data.output_index
-            argumentsByIndex.set(k, (argumentsByIndex.get(k) ?? "") + data.delta)
+        case "response.function_call_arguments.delta": {
+          const idx = outputIndex(data.output_index)
+          if (idx !== undefined && typeof data.delta === "string") {
+            argumentsByIndex.set(idx, (argumentsByIndex.get(idx) ?? "") + data.delta)
           }
           break
-        case "response.function_call_arguments.done":
+        }
+        case "response.function_call_arguments.done": {
           // 终局完整参数优先；只有 delta 的网关仍可从 argumentsByIndex 回填。
-          if (Number.isFinite(data.output_index) && typeof data.arguments === "string") {
-            argumentsByIndex.set(data.output_index, data.arguments)
-          }
+          const idx = outputIndex(data.output_index)
+          if (idx !== undefined && typeof data.arguments === "string") argumentsByIndex.set(idx, data.arguments)
           break
+        }
         case "response.completed":
           if (data.response) completed = data.response
+          if (data.response?.error || /^(failed|cancelled)$/i.test(String(data.response?.status ?? ""))) {
+            failed = data.response.error ?? { code: data.response.status, message: "response failed" }
+          }
           sawCompleted = true
           break
         case "response.incomplete":
@@ -125,7 +159,7 @@ export function createResponsesAggregator() {
       if (completed) {
         const readableText = (item) => Array.isArray(item?.content) && item.content.some((p) =>
           p && typeof p === "object" && ((typeof p.text === "string" && p.text.trim()) || (typeof p.refusal === "string" && p.refusal.trim())))
-        // completed 完整可读时原样返回（对象身份保持，权威路径不二次次次拼装）。
+        // completed is authoritative when readable; do not rebuild it unnecessarily.
         // 只有「壳/空 content/缺 item」才需要与 delta 累积合并。
         const deltaIdx = new Set()
         for (const k of [...textByIndex.keys(), ...refusalByIndex.keys()]) deltaIdx.add(Number(String(k).split(":")[0]))

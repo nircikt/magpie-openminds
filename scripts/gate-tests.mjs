@@ -8,13 +8,15 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-// 基线：只许涨不许跌（删测试必须同步改这里，评审时看得见）
-const MIN_TESTS = 182
+// 主工作树基线：以当前实际全量测试数为下限，只许涨不许跌。
+// audit2-gates 的隔离副本会排除自身 9 条元测试，并在副本中同步扣减此基线。
+const MIN_TESTS = 251
 const REQUIRED = [
   "tests/anthropic.test.mjs",
   "tests/audit-fixes.test.mjs",
   "tests/audit2-cache.test.mjs",
   "tests/audit2-stream.test.mjs",
+  "tests/audit3.test.mjs",
   "tests/behavior.test.mjs",
   "tests/catalog.test.mjs",
   "tests/contract.test.mjs",
@@ -29,7 +31,7 @@ const REQUIRED = [
 ]
 // 注：audit2-gates.test.mjs 是门禁元测试，其副本会排除自身，故不入 REQUIRED；
 // 它的存在性由 scripts/check.mjs 断言（删 meta 会被 check 抓到，副本不受影响）。
-// MIN_TESTS 保持 182：元测试 fixture 的断言锚定该基线，产品文件删除已由 REQUIRED 全覆盖。
+// The baseline rises with new regression locks; REQUIRED covers product-file deletion.
 
 let failed = 0
 for (const f of REQUIRED) {

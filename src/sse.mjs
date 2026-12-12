@@ -1,16 +1,8 @@
-// 增量 SSE 解析器：Anthropic Messages 与 OpenAI Responses 两种流共用
-//
-// 注意（C1/C4 教训）：
-//  · 分片可能在任意字节处切断，CRLF 也会被切在中间，所以只用正则找事件边界，绝不逐行 readline。
-//  · 只把真实 `data:` 当成推进（keepalive 注释行不算），否则上游 ping 会把空闲看门狗喂死。
-//  · data 多行按规范用 "\n" 拼接后再 JSON.parse。
-const BOUNDARY = /\r\n\r\n|\n\n|\r\r/
-// carry 上限按 **UTF-8 字节** 计（1 MiB），不是字符：中文/emoji 一个字占 3~4 字节，
-// 只按 char 计会让真实内存占用放大到 3~4 倍。
-const MAX_CARRY_BYTES = 1024 * 1024
-// 每字节最多对应 1 个 UTF-16 码元（BMP 1:1，代理对 2 码元/4 字节），
-// 所以 char 长度没超过 MAX_CARRY_BYTES/3 时字节一定不超限，可以跳过昂贵计算。
-const CARRY_CHAR_FASTPATH = Math.floor(MAX_CARRY_BYTES / 3)
+// Incremental SSE parser shared by Anthropic Messages and OpenAI Responses.
+// Decode UTF-8 before pushing here. The line state machine accepts LF, CR and
+// CRLF split at arbitrary boundaries; complete frames may be larger than the
+// unfinished-line guard, but all buffered bytes remain explicitly bounded.
+const MAX_LINE_BYTES = 4 * 1024 * 1024
 
 function utf8Bytes(text) {
   if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") return Buffer.byteLength(text, "utf8")
@@ -19,7 +11,7 @@ function utf8Bytes(text) {
 
 export class SSECarryTooLarge extends Error {
   constructor(bytes) {
-    super(`未终止 SSE 事件超过 ${MAX_CARRY_BYTES} 字节（实际 ${bytes} 字节）`)
+    super(`SSE 行或事件超过 ${MAX_LINE_BYTES} 字节（实际 ${bytes} 字节）`)
     this.name = "SSECarryTooLarge"
     this.status = 413
     this.code = "sse_carry_too_large"
@@ -27,12 +19,7 @@ export class SSECarryTooLarge extends Error {
   }
 }
 
-// 只在 char 长度越过快路径阈值时才真算字节，避免逐帧 O(n) 复制
-function assertCarry(buffer) {
-  if (buffer.length <= CARRY_CHAR_FASTPATH) return
-  const bytes = utf8Bytes(buffer)
-  if (bytes > MAX_CARRY_BYTES) throw new SSECarryTooLarge(bytes)
-}
+
 
 export function parseFrame(raw) {
   if (typeof raw !== "string" || raw.trim() === "") return null
@@ -64,35 +51,76 @@ export function parseFrame(raw) {
 }
 
 export function createSSEParser() {
-  let buffer = ""
-  return {
-    /** 喂一段文本，返回本次被完整切出的事件数组 */
-    push(chunk) {
-      if (chunk) buffer += chunk
-      const events = []
-      for (;;) {
-        // carry 护栏必须在任何 continue / 边界查找之前，防止无换行长行无限膨胀。
-        assertCarry(buffer)
-        const m = BOUNDARY.exec(buffer)
-        if (!m) break
-        const raw = buffer.slice(0, m.index)
-        buffer = buffer.slice(m.index + m[0].length)
-        const ev = parseFrame(raw)
-        if (ev) events.push(ev)
+  let carry = ""
+  let event = ""
+  let dataLines = []
+  let dataBytes = 0
+  let lastCR = false
+  let atStart = true
+  const reset = () => { event = ""; dataLines = []; dataBytes = 0 }
+  const emit = () => {
+    if (!dataLines.length && !event) return null
+    const data = dataLines.join("\n")
+    let json = null, done = false
+    if (data === "[DONE]") { done = true; event ||= "done" }
+    else if (data) { try { json = JSON.parse(data) } catch { json = null } }
+    const ev = { event, data, json: json ?? (data ? null : (event ? { type: event } : null)), done, unparsed: Boolean(data) && !done && json === null }
+    reset()
+    return ev
+  }
+  const line = (raw) => {
+    if (raw === "") return emit()
+    if (raw.startsWith(":")) return null
+    const colon = raw.indexOf(":")
+    const field = colon === -1 ? raw : raw.slice(0, colon)
+    let value = colon === -1 ? "" : raw.slice(colon + 1)
+    if (value.startsWith(" ")) value = value.slice(1)
+    if (field === "event") event = value.trim()
+    else if (field === "data") {
+      dataBytes += utf8Bytes(value) + (dataLines.length ? 1 : 0)
+      if (dataBytes > MAX_LINE_BYTES) throw new SSECarryTooLarge(dataBytes)
+      dataLines.push(value)
+    }
+    return null
+  }
+  const consume = (chunk) => {
+    const events = []
+    let start = 0
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ch = chunk[i]
+      if (lastCR) {
+        lastCR = false
+        if (ch === "\n") { start = i + 1; continue }
       }
+      if (ch !== "\r" && ch !== "\n") continue
+      const raw = carry + chunk.slice(start, i)
+      carry = ""
+      if (utf8Bytes(raw) > MAX_LINE_BYTES) throw new SSECarryTooLarge(utf8Bytes(raw))
+      const ev = line(raw)
+      if (ev) events.push(ev)
+      start = i + 1
+      lastCR = ch === "\r"
+    }
+    carry += chunk.slice(start)
+    if (utf8Bytes(carry) > MAX_LINE_BYTES) throw new SSECarryTooLarge(utf8Bytes(carry))
+    return events
+  }
+  return {
+    push(chunk) {
+      if (!chunk) return []
+      if (atStart && chunk.startsWith("\uFEFF")) chunk = chunk.slice(1)
+      atStart = false
+      return consume(chunk)
+    },
+    flush() {
+      const events = []
+      if (carry) { if (utf8Bytes(carry) > MAX_LINE_BYTES) throw new SSECarryTooLarge(utf8Bytes(carry)); const ev = line(carry); carry = ""; if (ev) events.push(ev) }
+      const ev = emit()
+      if (ev) events.push(ev)
+      lastCR = false
       return events
     },
-    /** 流结束时把残余（无空行结尾的最后一帧）吐出来 */
-    flush() {
-      assertCarry(buffer)
-      const rest = buffer
-      buffer = ""
-      const ev = parseFrame(rest)
-      return ev ? [ev] : []
-    },
-    get pending() {
-      return buffer.length
-    },
+    get pending() { return carry.length + dataBytes },
   }
 }
 
@@ -113,12 +141,22 @@ export function errorFromEvent(ev) {
   if (d.type === "error" && d.error) return d.error
   if (ev.event === "error" || d.type === "error" || d.event === "error") return d.error ?? d
   if (d.success === false) return d.error ?? d
-  const code = typeof d.code === "string" ? d.code.toLowerCase() : ""
+  const nested = d.error && typeof d.error === "object" ? d.error : null
+  if (nested && (nested.code || /^(?:error|.+_error)$/i.test(String(nested.type ?? "")))) return nested
+  if (typeof d.error === "string" && d.error.trim()) return d.error
+  const response = d.response && typeof d.response === "object" ? d.response : null
+  if (response && (response.error || /^(failed|cancelled)$/i.test(String(response.status ?? "")))) return response.error ?? { code: response.status, message: response.error_description ?? "response failed" }
+  const code = typeof d.code === "string" ? d.code.toLowerCase()
+    : Number.isInteger(d.code) && d.code >= 400 && d.code <= 599 ? String(d.code) : ""
   const type = typeof d.type === "string" ? d.type.toLowerCase() : ""
   const hasText = typeof d.text === "string" && d.text.length > 0
   const hasOutput = Array.isArray(d.output) && d.output.length > 0
   const hasContent = Array.isArray(d.content) && d.content.length > 0
-  if (code && /^(auth_|unauthorized|sign_in_expired|invalid_api_key|api_key_required|rate_limit|rate_limited|insufficient_balance|billing|model_not_found|model_unavailable|unsupported_model|stream_required|unsupported_endpoint)/.test(code)) {
+  const numericHttp = Number.isInteger(d.code) && d.code >= 400 && d.code <= 599
+  const nestedStatus = statusFromEvent(ev, 200)
+  if (nestedStatus >= 400 && nestedStatus <= 599 && (nested || d.message)) return nested ?? d
+  if ((code && /^(auth_|unauthorized|sign_in_expired|invalid_api_key|api_key_required|rate_limit|rate_limited|insufficient_balance|billing|model_not_found|model_unavailable|unsupported_model|stream_required|unsupported_endpoint)/.test(code))
+    || (numericHttp && (d.message || d.error))) {
     return d.error ?? d
   }
   if (/^(error|authentication_error|rate_limit_error|overloaded_error|insufficient_balance|billing_error)$/.test(type)) return d.error ?? d
@@ -131,7 +169,8 @@ export function statusFromEvent(ev, fallback = 200) {
   const d = ev?.json
   if (!d || typeof d !== "object") return fallback
   for (const key of ["status", "http_status", "httpStatus"]) {
-    const v = Number(d[key])
+    const raw = d[key]
+    const v = typeof raw === "number" || (typeof raw === "string" && /^\d{3}$/.test(raw.trim())) ? Number(raw) : NaN
     if (Number.isInteger(v) && v >= 100 && v <= 599) return v
   }
   return fallback

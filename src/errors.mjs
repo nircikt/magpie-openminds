@@ -80,7 +80,7 @@ export function codeOf(body) {
 
 export function messageOf(body) {
   if (!body || typeof body !== "object") return ""
-  const candidates = [body.message, body.error?.message, body.msg, body.error_description, body.detail]
+  const candidates = [body.message, body.error?.message, typeof body.error === "string" ? body.error : undefined, body.msg, body.error_description, body.detail]
   for (const m of candidates) {
     if (typeof m === "string" && m.trim()) return m.trim()
     if (m && typeof m === "object" && typeof m.message === "string" && m.message.trim()) return m.message.trim()
@@ -112,7 +112,10 @@ export function isErrorEnvelope(body) {
   if (Array.isArray(body)) return false
   const code = codeOf(body)
   const authLike = isAuthCode(code) || /^(rate_limit|rate_limited|insufficient_balance|billing|permission|forbidden)/i.test(code)
-  if (authLike || body.type === "error" || body.success === false || (body.error && typeof body.error === "object" && (body.error.message || body.error.code))) return true
+  const numericHttp = Number.isInteger(body.code) && body.code >= 400 && body.code <= 599
+  if (authLike || (numericHttp && (body.message || body.error)) || body.type === "error" || body.success === false
+    || (typeof body.error === "string" && body.error.trim())
+    || (body.error && typeof body.error === "object" && (body.error.message || body.error.code))) return true
   if (!code || /^(ok|success|0|200)$/i.test(code)) return false
   // 空 choices 不给豁免：空数组 + 错误码是典型 200 错误信封（AC9）
   const meaningful = ("content" in body && body.content != null && (!Array.isArray(body.content) || body.content.length > 0))
@@ -128,8 +131,13 @@ export function isErrorEnvelope(body) {
  * @param {any} body 已解析的响应体（可为空）
  */
 export function normalizeVendorError(status, body) {
-  const code = codeOf(body) || `http_${status}`
+  let code = codeOf(body) || `http_${status}`
   const vendorMessage = messageOf(body)
+  // new-api 的 200 错误信封可能把 HTTP 状态放在数字 code；只有 4xx/5xx 且带错误内容才升格。
+  if (status >= 200 && status < 300 && Number.isInteger(body?.code) && body.code >= 400 && body.code <= 599 && (vendorMessage || body.error)) {
+    status = body.code
+    code = `http_${status}`
+  }
   const lower = code.toLowerCase()
 
   if (status === 401 || isAuthCode(code)) {
@@ -217,13 +225,15 @@ export function fromApiError(err) {
   const headers = {}
   if (err?.signIn === "expired") headers["x-magpie-sign-in"] = "expired"
   if (err?.signIn === "kept") headers["x-magpie-sign-in"] = "kept"
-  if (err?.retryAfter) headers["retry-after"] = String(err.retryAfter)
+  if (Number.isFinite(err?.retryAfter) && err.retryAfter >= 0) headers["retry-after"] = String(err.retryAfter)
   return errorResponse(status, err?.code ?? "upstream_error", err?.message ?? "上游错误", headers)
 }
 
 // 超时旋钮：空串/undefined/null 回落默认，0=禁用，上夹 2^31-1（AG6/X4）。
 export function numOption(value, fallback) {
   if (value === undefined || value === null || value === "") return fallback
+  if (typeof value !== "number" && typeof value !== "string") return fallback
+  if (typeof value === "string" && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value.trim())) return fallback
   const n = Number(value)
   if (!Number.isFinite(n)) return fallback
   if (n <= 0) return 0
@@ -238,20 +248,19 @@ export function numOption(value, fallback) {
 export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5000, idleMs = 2000, signal } = {}) {
   if (!res || typeof res.text !== "function") return ""
   const cancelErr = () => (signal?.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError"))
-  const cancelBody = () => { try { void res.body?.cancel?.(cancelErr())?.catch?.(() => {}) } catch { /* ignore */ } }
-  // 已取消（含迟到响应：deadline 先落定、传输忽略 signal 后才到达）立刻 cancel body 并抛 AbortError。
+  const cancelBody = (reason = cancelErr()) => { try { void res.body?.cancel?.(reason)?.catch?.(() => {}) } catch { /* ignore */ } }
+  const bounded = (text) => typeof text === "string" ? text.slice(0, Math.max(0, maxBytes)) : ""
   if (signal?.aborted) { cancelBody(); throw cancelErr() }
   if (!res.body || typeof res.body.getReader !== "function") {
     let timer
     let onAbort
-    const guard = new Promise((resolve) => { timer = setTimeout(() => resolve(""), timeoutMs) })
+    const guard = new Promise((resolve) => { timer = setTimeout(() => { cancelBody(new Error("readTextBounded timeout")); resolve("") }, timeoutMs) })
     const abortP = signal ? new Promise((_, reject) => {
-      onAbort = () => reject(cancelErr())
+      onAbort = () => { cancelBody(); reject(cancelErr()) }
       signal.addEventListener("abort", onAbort, { once: true })
     }) : null
     try {
-      const text = await Promise.race([res.text().catch(() => ""), guard, ...(abortP ? [abortP] : [])])
-      return typeof text === "string" ? text.slice(0, maxBytes) : ""
+      return bounded(await Promise.race([res.text().catch(() => ""), guard, ...(abortP ? [abortP] : [])]))
     } finally {
       clearTimeout(timer)
       if (onAbort) signal.removeEventListener("abort", onAbort)
@@ -263,48 +272,50 @@ export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5
   let size = 0
   let done = false
   let timeoutTimer
+  let idleTimer
   let onAbort
+  const stop = (reason) => { void reader.cancel(reason).catch(() => {}) }
+  const armIdle = (reject) => {
+    clearTimeout(idleTimer)
+    if (Number.isFinite(idleMs) && idleMs > 0) idleTimer = setTimeout(() => {
+      const err = new Error("readTextBounded idle timeout")
+      stop(err)
+      reject(err)
+    }, idleMs)
+  }
   const deadline = new Promise((resolve) => {
     timeoutTimer = setTimeout(() => {
-      if (!done) {
-        void reader.cancel(new Error("readTextBounded timeout")).catch(() => {})
-        resolve("__timeout__")
-      }
+      if (!done) { stop(new Error("readTextBounded timeout")); resolve("__timeout__") }
     }, timeoutMs)
   })
-  const abortP = signal ? new Promise((_, reject) => {
-    onAbort = () => { void reader.cancel(cancelErr()).catch(() => {}); reject(cancelErr()) }
+  const abortP = signal ? new Promise((resolve) => {
+    onAbort = () => { stop(cancelErr()); resolve("__abort__") }
     signal.addEventListener("abort", onAbort, { once: true })
   }) : null
   try {
     for (;;) {
       let r
+      const idleP = new Promise((_, reject) => armIdle(reject))
       try {
-        r = await Promise.race([reader.read(), deadline, ...(abortP ? [abortP] : [])])
+        r = await Promise.race([reader.read(), deadline, idleP, ...(abortP ? [abortP] : [])])
       } catch (err) {
         if (signal?.aborted) throw err
         break
-      }
-      if (r === "__timeout__" || !r) break
-      if (r.done) break
+      } finally { clearTimeout(idleTimer) }
+      if (r === "__abort__" || signal?.aborted) throw cancelErr()
+      if (r === "__timeout__" || !r || r.done) break
       const chunk = r.value
       size += chunk?.byteLength ?? 0
       pieces.push(dec.decode(chunk, { stream: true }))
-      if (size >= maxBytes) {
-        void reader.cancel(new Error("readTextBounded too large")).catch(() => {})
-        break
-      }
+      if (size >= maxBytes) { stop(new Error("readTextBounded too large")); break }
     }
-    return pieces.join("").slice(0, maxBytes) + dec.decode()
+    return bounded(pieces.join("") + dec.decode())
   } finally {
     done = true
     clearTimeout(timeoutTimer)
+    clearTimeout(idleTimer)
     if (onAbort) signal.removeEventListener("abort", onAbort)
-    try {
-      reader.releaseLock?.()
-    } catch {
-      /* 已 cancel 的 reader 释放可失败，忽略 */
-    }
+    try { reader.releaseLock?.() } catch { /* cancelled stream */ }
   }
 }
 
