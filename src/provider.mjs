@@ -37,10 +37,23 @@ export function sdkFor(id) {
 // 上限只说站点/厂商真报了的值；动态目录里没元数据的 id 用保守下限，绝不按名字编能力（skill §P4.2）。
 export const FLOOR = { context: 32000, output: 8192 }
 
+// 站点 /v1/models 不声明 context/output 元数据，不同分组的上限可能不同。
+// 两个环境变量允许本机按实际分组调高/调低（不写死、也不假装是厂商声明）：
+//   OPENMINDS_CONTEXT=1000000  OPENMINDS_OUTPUT=64000
+function envLimit(name) {
+  const raw = typeof process !== "undefined" ? process.env?.[name] : undefined
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 10_000_000) : undefined
+}
+const CONTEXT_OVERRIDE = envLimit("OPENMINDS_CONTEXT")
+const OUTPUT_OVERRIDE = envLimit("OPENMINDS_OUTPUT")
+if (CONTEXT_OVERRIDE) FLOOR.context = CONTEXT_OVERRIDE
+if (OUTPUT_OVERRIDE) FLOOR.output = OUTPUT_OVERRIDE
+
 export const MODEL_DEFS = [
   // 站点实测：当前 key 的分组只暴露这两条 GPT id。
-  { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", context: 200000, output: 32000, reasoning: true, image: true },
-  { id: "gpt-6-astra", name: "GPT-6 Astra", context: 200000, output: 32000, reasoning: true, image: true },
+  { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", context: CONTEXT_OVERRIDE ?? 200000, output: OUTPUT_OVERRIDE ?? 32000, reasoning: true, image: true },
+  { id: "gpt-6-astra", name: "GPT-6 Astra", context: CONTEXT_OVERRIDE ?? 200000, output: OUTPUT_OVERRIDE ?? 32000, reasoning: true, image: true },
 ]
 
 // 统一产模型条目：静态(config)与动态(provider.models)共用，避免两处字段漂移。

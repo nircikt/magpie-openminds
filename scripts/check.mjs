@@ -73,7 +73,7 @@ const files = [
   ...await walk(path.join(root, "src")),
   ...await walk(path.join(root, "tests")),
   ...await walk(path.join(root, "scripts")),
-  "index.mjs", "package.json", "README.md",
+  "index.mjs", "package.json", "README.md", "CHANGELOG.md",
   ...(await readdir(path.join(root, ".github/workflows"), { withFileTypes: true }).catch(() => []))
     .filter((e) => e.isFile()).map((e) => `.github/workflows/${e.name}`),
 ]
@@ -85,7 +85,8 @@ for (const f of files) {
     clean = false
   }
 }
-ok(clean, `全部 ${files.length} 个 JS 文件无 U+FFFD / 本机绝对路径`)
+// 扫描面比「JS 文件」宽：src/tests/scripts + 入口 + package.json + README + workflows（含 md/yml/json）
+ok(clean, `全部 ${files.length} 个文件（js/mjs/json/md/yml）无 U+FFFD / 本机绝对路径`)
 
 console.log(failed === 0 ? "\nALL CHECKS PASSED" : `\n${failed} CHECK(S) FAILED`)
 process.exit(failed === 0 ? 0 : 1)

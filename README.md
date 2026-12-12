@@ -37,14 +37,31 @@ key 存在 Magpie 原有的 plugin-auth 里，按 provider id `openminds` 隔离
 - 额度卡片兼容 `GET /v1/usage` 的既有字段（USD 余额 / 5h·1d·7d 限额）。**实测当前 key 分组下该端点已关闭**（404 `unsupported_endpoint`），所以卡片显示站点提示而不是数字；插件不会把「读不到额度」标成账号过期，也不会把未知用量填 0。
 - 模型存在 ≠ 对你的分组可用：站内会按分组白名单过滤，`Model "xxx" is not available for this group` 属于分组级 404，只影响该模型。
 
+## 可调参数
+
+三个环境变量都可选，不设就走默认值；设了非法值（0 / NaN / 负数）会被忽略而不是把插件搞坏。
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `OPENMINDS_IDLE_MS` | `180000` | 上游「多久没有任何正文数据」就判定僵死流（504）。`0` = 关掉看门狗（不推荐，只用于排障）。等价于插件选项 `idleMs` / `timeoutMs`。 |
+| `OPENMINDS_CONTEXT` | `200000` | 覆盖模型上下文上限。站点 `/v1/models` 不声明上限，不同分组实际额度可能不同；按你的分组实测值调高/调低。 |
+| `OPENMINDS_OUTPUT` | `32000` | 覆盖单次输出上限，规则同上。 |
+
 ## 故障排查
 
 | 现象 | 原因与处理 |
 |---|---|
 | `sign_in_expired` / 401 | key 错、被禁用、过期或额度耗尽；去 `/keys` 页检查状态并重新登录 |
+| `sign_in_required` / 401 | 还没填 key；插件不会用空 key 去撞站点 |
+| 503 `credential_unavailable` | Magpie 自己读凭据失败（宿主侧瞬态）；插件特意不返回 401，避免把你踢下线，重试即可 |
+| 403 `permission_error` | key 所在**分组**不放行该端点（实测当前分组禁用 `/v1/messages`）。这是站内权限，不是账号失效，插件回 `signIn: kept` |
 | 额度卡片没有数字 | 站点关了 `/v1/usage`；这是站点行为，不影响聊天 |
 | 404 `model_unavailable` | 模型不在你的分组白名单里；换站内可用模型或调整 key 分组 |
 | 400 `stream_required` | 站点准入检查只接受流式；插件正常路径会自动把请求改成 `stream:true`；若仍出现，说明请求绕过了 relay 或插件版本过旧 |
+| 413 `request_too_large` / `response_too_large` / `sse_carry_too_large` | 请求体 > 16 MiB、响应 > 4 MiB，或上游单个未终止 SSE 事件 > 1 MiB（按 UTF-8 字节算）；缩小输入或让提示词分段 |
+| 499 `cancelled` | 你（或宿主）主动取消了请求，属正常结束，不是故障 |
+| 504 `idle_timeout` | 上游连心跳都不发；调大 `OPENMINDS_IDLE_MS` 或换网络 |
+| 504 `incomplete_stream` / `incomplete_tool_call` | 上游流被截断且没给终局事件；重试。插件宁可报错也不返回半截回答 |
 | 503 `network_error` | 本机到 openminds.one 的网络不通；检查代理/网络 |
 | 模型能列出但聊天报错 | 站点会改分组/白名单；`magpie quota refresh openminds` 刷新额度后重试 |
 
@@ -58,6 +75,16 @@ node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 ```
 
 > PowerShell 与 cmd 都不会展开 `tests/*.test.mjs`，所以不要用 `node --test tests/*.test.mjs` 当门禁命令；CI 与本地都走 `npm test`。
+
+测试分层：
+
+| 文件 | 管什么 |
+|---|---|
+| `tests/audit-fixes.test.mjs` | 历史审计发现的每条 P0–P3 缺陷的回归锁 |
+| `tests/behavior.test.mjs` | 两种协议的真实请求形状：强制流式、SSE 聚合、工具调用、错误还原、请求头 |
+| `tests/selfcheck.test.mjs` | 交付自检：导出形状、config/auth 契约、fallback 标记、凭据不外泄、版本一致 |
+| `tests/models.test.mjs` | 模型表形状门禁：静态/动态同源、五类布尔、limit 合法、上限覆盖环境变量 |
+| `tests/patches-012.test.mjs` | 字节级护栏（UTF-8 计数）、调用方取消传播、额度 TTL 与瞬态文案、Responses 空 output 回填 |
 
 源码结构：`index.mjs`（装配）→ `src/provider.mjs`（模型与协议分叉）→ `src/relay.mjs`（强制流式与错误归一）→ `src/{anthropic,responses,sse}.mjs`（SSE 聚合）→ `src/{catalog,usage,errors}.mjs`（目录/额度/错误）。
 

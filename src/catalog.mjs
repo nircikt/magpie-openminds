@@ -22,19 +22,31 @@ export function createCatalogReader({ fetchImpl, getKey, userAgent, log = () => 
   const cache = new Map() // key → { at, models, fellBack }
   const inflight = new Map()
 
+  // AbortSignal.any 在 Node 20+ 才有；没有就退回调用方 signal（够用，不会更糟）
+  function safeAny(signals) {
+    try {
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") return AbortSignal.any(signals)
+    } catch {
+      /* 任一 signal 异常就退回单 signal */
+    }
+    return signals[0]
+  }
+
   function staticFallback() {
     return withFellBack(modelsForProvider(), true)
   }
 
-  async function fetchLive(key) {
+  async function fetchLive(key, signal) {
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(new Error("models timeout")), FETCH_TIMEOUT_MS)
+    // 调用方 signal 一到就掐断（宿主切页/换 provider 时不该继续等 15s）
+    const merged = signal ? safeAny([signal, ctrl.signal]) : ctrl.signal
     let res
     try {
       res = await fetchImpl(`${BASE}/models`, {
         method: "GET",
         headers: { authorization: `Bearer ${key}`, "x-api-key": key, "user-agent": userAgent, "accept-encoding": "identity" },
-        signal: ctrl.signal,
+        signal: merged,
       })
     } finally {
       clearTimeout(timer)
@@ -78,7 +90,7 @@ export function createCatalogReader({ fetchImpl, getKey, userAgent, log = () => 
   }
 
   return {
-    async read(key) {
+    async read(key, { signal } = {}) {
       if (!key) return staticFallback()
       const hit = cache.get(key)
       const now = Date.now()
@@ -87,7 +99,7 @@ export function createCatalogReader({ fetchImpl, getKey, userAgent, log = () => 
       if (running) return running
       const task = (async () => {
         try {
-          const models = withFellBack(await fetchLive(key), false)
+          const models = withFellBack(await fetchLive(key, signal), false)
           cache.set(key, { at: Date.now(), models, fellBack: false })
           return models
         } catch (err) {

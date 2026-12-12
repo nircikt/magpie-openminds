@@ -66,45 +66,54 @@ export function createResponsesAggregator() {
       }
     },
     result() {
-      if (completed) return completed
+      const build = (base) => {
+        const outIdx = new Set()
+        const partsByItem = new Map()
+        for (const k of [...textByIndex.keys(), ...refusalByIndex.keys()]) {
+          const [o, c] = String(k).split(":")
+          const oi = Number(o)
+          if (!Number.isFinite(oi)) continue
+          outIdx.add(oi)
+          if (!partsByItem.has(oi)) partsByItem.set(oi, new Map())
+          const ci = c === undefined ? 0 : Number(c)
+          const slot = partsByItem.get(oi).get(ci) ?? {}
+          const t = textByIndex.get(k)
+          const r = refusalByIndex.get(k)
+          if (typeof t === "string" && t) slot.text = t
+          if (typeof r === "string" && r) slot.refusal = r
+          partsByItem.get(oi).set(ci, slot)
+        }
+        for (const i of items.keys()) if (!outIdx.has(i)) outIdx.add(i)
+        const output = []
+        for (const idx of [...outIdx].sort((a, b) => a - b)) {
+          const item = items.get(idx) ?? { type: "message", role: "assistant" }
+          // 只有 message item 才有 content；function_call / reasoning 等保持原样。
+          if (item.type && item.type !== "message") {
+            output.push(item)
+            continue
+          }
+          const parts = [...(partsByItem.get(idx) ?? new Map()).entries()].sort((a, b) => a[0] - b[0])
+          if (!parts.length) {
+            output.push(item)
+            continue
+          }
+          const content = parts.map(([, p]) =>
+            typeof p.refusal === "string" && p.refusal ? { type: "refusal", refusal: p.refusal } : { type: "output_text", text: p.text ?? "" },
+          )
+          output.push({ ...item, content })
+        }
+        return { ...base, status: incomplete ? "incomplete" : "completed", output }
+      }
+      if (completed) {
+        // 标准形态：completed 带完整 output，直接用它（权威）。
+        if (Array.isArray(completed.output) && completed.output.length > 0) return completed
+        // 少数网关只回 {id,usage,status}：此时若已累积 delta 却照抄空 output，回答会凭空消失。
+        // 只用 delta 补回 output，其余字段（id/usage/status）仍以 completed 为准。
+        const filled = build(completed)
+        return filled.output.length ? filled : completed
+      }
       // 没收到 completed：用已有片段拼一个最小可用对象，但标记 incomplete，调用方决定是否按失败处理。
-      const base = created ?? { id: "resp_openminds", object: "response", status: "completed" }
-      const outIdx = new Set()
-      const partsByItem = new Map()
-      for (const k of [...textByIndex.keys(), ...refusalByIndex.keys()]) {
-        const [o, c] = String(k).split(":")
-        const oi = Number(o)
-        if (!Number.isFinite(oi)) continue
-        outIdx.add(oi)
-        if (!partsByItem.has(oi)) partsByItem.set(oi, new Map())
-        const ci = c === undefined ? 0 : Number(c)
-        const slot = partsByItem.get(oi).get(ci) ?? {}
-        const t = textByIndex.get(k)
-        const r = refusalByIndex.get(k)
-        if (typeof t === "string" && t) slot.text = t
-        if (typeof r === "string" && r) slot.refusal = r
-        partsByItem.get(oi).set(ci, slot)
-      }
-      for (const i of items.keys()) if (!outIdx.has(i)) outIdx.add(i)
-      const output = []
-      for (const idx of [...outIdx].sort((a, b) => a - b)) {
-        const item = items.get(idx) ?? { type: "message", role: "assistant" }
-        // 只有 message item 才有 content；function_call / reasoning 等保持原样。
-        if (item.type && item.type !== "message") {
-          output.push(item)
-          continue
-        }
-        const parts = [...(partsByItem.get(idx) ?? new Map()).entries()].sort((a, b) => a[0] - b[0])
-        if (!parts.length) {
-          output.push(item)
-          continue
-        }
-        const content = parts.map(([, p]) =>
-          typeof p.refusal === "string" && p.refusal ? { type: "refusal", refusal: p.refusal } : { type: "output_text", text: p.text ?? "" },
-        )
-        output.push({ ...item, content })
-      }
-      return { ...base, status: incomplete ? "incomplete" : "completed", output }
+      return build(created ?? { id: "resp_openminds", object: "response", status: "completed" })
     },
     get completed() { return sawCompleted },
     get incomplete() { return incomplete },

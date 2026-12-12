@@ -5,15 +5,33 @@
 //  · 只把真实 `data:` 当成推进（keepalive 注释行不算），否则上游 ping 会把空闲看门狗喂死。
 //  · data 多行按规范用 "\n" 拼接后再 JSON.parse。
 const BOUNDARY = /\r\n\r\n|\n\n|\r\r/
-const MAX_CARRY_CHARS = 1024 * 1024
+// carry 上限按 **UTF-8 字节** 计（1 MiB），不是字符：中文/emoji 一个字占 3~4 字节，
+// 只按 char 计会让真实内存占用放大到 3~4 倍。
+const MAX_CARRY_BYTES = 1024 * 1024
+// 每字节最多对应 1 个 UTF-16 码元（BMP 1:1，代理对 2 码元/4 字节），
+// 所以 char 长度没超过 MAX_CARRY_BYTES/3 时字节一定不超限，可以跳过昂贵计算。
+const CARRY_CHAR_FASTPATH = Math.floor(MAX_CARRY_BYTES / 3)
+
+function utf8Bytes(text) {
+  if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") return Buffer.byteLength(text, "utf8")
+  return new TextEncoder().encode(text).byteLength
+}
 
 export class SSECarryTooLarge extends Error {
-  constructor(size) {
-    super(`未终止 SSE 事件超过 ${MAX_CARRY_CHARS} 字符（${size}）`)
+  constructor(bytes) {
+    super(`未终止 SSE 事件超过 ${MAX_CARRY_BYTES} 字节（实际 ${bytes} 字节）`)
     this.name = "SSECarryTooLarge"
     this.status = 413
     this.code = "sse_carry_too_large"
+    this.bytes = bytes
   }
+}
+
+// 只在 char 长度越过快路径阈值时才真算字节，避免逐帧 O(n) 复制
+function assertCarry(buffer) {
+  if (buffer.length <= CARRY_CHAR_FASTPATH) return
+  const bytes = utf8Bytes(buffer)
+  if (bytes > MAX_CARRY_BYTES) throw new SSECarryTooLarge(bytes)
 }
 
 export function parseFrame(raw) {
@@ -54,7 +72,7 @@ export function createSSEParser() {
       const events = []
       for (;;) {
         // carry 护栏必须在任何 continue / 边界查找之前，防止无换行长行无限膨胀。
-        if (buffer.length > MAX_CARRY_CHARS) throw new SSECarryTooLarge(buffer.length)
+        assertCarry(buffer)
         const m = BOUNDARY.exec(buffer)
         if (!m) break
         const raw = buffer.slice(0, m.index)
@@ -66,7 +84,7 @@ export function createSSEParser() {
     },
     /** 流结束时把残余（无空行结尾的最后一帧）吐出来 */
     flush() {
-      if (buffer.length > MAX_CARRY_CHARS) throw new SSECarryTooLarge(buffer.length)
+      assertCarry(buffer)
       const rest = buffer
       buffer = ""
       const ev = parseFrame(rest)

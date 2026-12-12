@@ -11,8 +11,9 @@
 import { isAuthCode, codeOf, parseJsonSafe, readTextBounded } from "./errors.mjs"
 
 const TIMEOUT_MS = 10_000
-const OK_TTL_MS = 30_000
-const FAIL_TTL_MS = 15_000
+// 契约：成功结果可以长缓存（宿主一次渲染会连问多次），失败要短缓存（否则站点恢复后卡片还空着）。
+const OK_TTL_MS = 60_000
+const FAIL_TTL_MS = 5_000
 const ERR_BYTES = 64 * 1024
 
 function num(v) {
@@ -129,7 +130,12 @@ export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs =
         // 额度读不到不是账号失效：只有错误体自己说是账号级才算 expired。
         const code = body ? codeOf(body) : ""
         const expired = res.status === 401 && isAuthCode(code)
-        const out = { windows: [], signIn: expired ? "expired" : "kept", error: msg }
+        // 429/5xx 是瞬态：文案里带上 retry-after，方便用户知道「等多久再看」；但绝不标 expired。
+        const retryAfter = res.headers.get("retry-after")
+        const transient = res.status === 429 || res.status >= 500
+        const suffix = transient && retryAfter ? `（${retryAfter}s 后可重试）` : ""
+        const out = { windows: [], signIn: expired ? "expired" : "kept", error: msg + suffix }
+
         store.set(key, { at: Date.now(), value: out, failed: true })
         return out
       }

@@ -132,8 +132,10 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       async models(provider, ctx = {}) {
         const auth = ctx?.auth
         const key = keyOf(auth)
-        if (!key) return catalog.read("")
-        return catalog.read(key)
+        // ctx.signal：宿主切页/换 provider 时立刻放弃目录请求，不占 15s
+        const signal = ctx?.signal ?? ctx?.abort
+        if (!key) return catalog.read("", { signal })
+        return catalog.read(key, { signal })
       },
     },
 

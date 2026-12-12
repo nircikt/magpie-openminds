@@ -44,8 +44,15 @@ function pathOf(url) {
   return p.replace(/^\/v1(?=\/|$)/, "").replace(/\/+$/, "") || "/"
 }
 
+// UTF-8 字节数：Buffer 走零拷贝路径；拿不到 Buffer 的环境退回 TextEncoder。
+function utf8Bytes(text) {
+  if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") return Buffer.byteLength(text, "utf8")
+  return new TextEncoder().encode(text).byteLength
+}
+
 function withIdle(promise, idleMs, label) {
   if (!Number.isFinite(idleMs) || idleMs <= 0) return promise
+
   let timer
   const guard = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new ApiError(504, "idle_timeout", `${label} 超过 ${Math.round(idleMs / 1000)}s 没有任何数据`)), idleMs)
@@ -57,7 +64,8 @@ async function bodyToText(body) {
   if (body === undefined || body === null) return ""
   if (typeof body === "string") {
     // 字符串是最常见形态：必须在这里就拦，否则超限请求会整包上送（浪费上游配额与本机内存）。
-    if (body.length > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", "请求体过大")
+    // 注意按 UTF-8 字节算（Buffer.byteLength 不复制），char 长度在非 ASCII 下会低估 1~3 倍。
+    if (utf8Bytes(body) > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", "请求体过大")
     return body
   }
   if (body instanceof Uint8Array) {
@@ -115,7 +123,7 @@ function passthrough(res, idleMs) {
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
 
-async function collectStream(res, { protocol, idleMs, model }) {
+async function collectStream(res, { protocol, idleMs, model, signal }) {
   const reader = res.body?.getReader()
   if (!reader) throw new ApiError(502, "empty_stream", "上游返回了空响应体")
   const parser = createSSEParser()
@@ -127,6 +135,8 @@ async function collectStream(res, { protocol, idleMs, model }) {
   let ok = false
   try {
     for (;;) {
+      // 宿主取消后必须停止继续吃上游（否则白烧配额，且 cancel 要等整段读完才生效）
+      if (signal?.aborted) throw new ApiError(499, "cancelled", "请求已取消")
       const r = await withIdle(reader.read(), idleMs, "上游流")
       if (r.done) break
       bytes += r.value?.byteLength ?? 0
@@ -221,7 +231,8 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
     try {
       auth = typeof getAuth === "function" ? await getAuth() : null
     } catch (err) {
-      return errorResponse(401, "sign_in_required", `读取凭据失败：${err?.message ?? err}`, { "x-magpie-sign-in": "kept" })
+      // 读凭据失败是宿主侧瞬态问题：不能回 401（宿主会当成「需要重新登录」把人踢下线）
+      return errorResponse(503, "credential_unavailable", `读取凭据失败：${err?.message ?? err}`, { "x-magpie-sign-in": "kept" })
     }
     const key = keyOf(auth)
     if (!key) {
@@ -283,8 +294,10 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
           return errorResponse(400, "invalid_request_body", "请求体不是合法 JSON")
         }
         clientWantedStream = parsedBody.stream === true
-        // /messages/count_tokens 和 /responses/compact 是站点放行的非流端点，强制 stream 会出错。
-        if (!isCountTokens && !path.endsWith("/compact") && parsedBody.stream !== true) {
+        // /messages/count_tokens、/responses/compact、/responses/get 是站点放行的非流端点，强制 stream 会出错。
+        // 只有根端点 /messages 与 /responses 需要强制流式。
+        const needsForcedStream = path === "/messages" || path === "/responses"
+        if (needsForcedStream && parsedBody.stream !== true) {
           // 站点铁律：非流式一律 stream_required。强制流式，回程再由本插件聚合。
           parsedBody.stream = true
           bodyText = JSON.stringify(parsedBody)
@@ -346,7 +359,7 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
       if (clientWantedStream) return passthrough(res, idle)
       try {
         const model = typeof parsedBody?.model === "string" ? parsedBody.model : ""
-        const result = await collectStream(res, { protocol: protocol, idleMs: idle, model })
+        const result = await collectStream(res, { protocol: protocol, idleMs: idle, model, signal })
         if (protocol === "messages" && typeof result.model !== "string") result.model = model
         return jsonResponse(result)
       } catch (err) {
@@ -373,7 +386,7 @@ export function createRelay({ fetchImpl, getAuth, keyOf, userAgent, idleMs = 180
       const fake = new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } })
       try {
         const model = typeof parsedBody?.model === "string" ? parsedBody.model : ""
-        const result = await collectStream(fake, { protocol: protocol, idleMs: idle, model })
+        const result = await collectStream(fake, { protocol: protocol, idleMs: idle, model, signal })
         if (protocol === "messages" && typeof result.model !== "string") result.model = model
         return jsonResponse(result)
       } catch (err) {

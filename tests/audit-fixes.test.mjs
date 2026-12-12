@@ -272,3 +272,60 @@ test("repackHeaders 删掉压缩/长度头；numOption 0 表示禁用", () => {
   assert.equal(numOption(0, 180), 0)
   assert.equal(numOption(2 ** 40, 180), 2 ** 31 - 1)
 })
+
+// ── 15. 0.1.2：二轮审出来的四处真 bug ────────────────────────────────────
+test("请求体上限按 UTF-8 字节算：14M 个非 ASCII 字符（>16MiB 字节）必须 413", async () => {
+  const { relay, calls } = makeRelay(() => json({}))
+  const body = "测".repeat(6 * 1024 * 1024) // 6M char = 18MiB UTF-8，char 长度只有 6M，旧逻辑会放行
+  assert.ok(Buffer.byteLength(body) > 16 * 1024 * 1024)
+  const res = await relay(`${BASE}/messages`, { method: "POST", body })
+  assert.equal(res.status, 413)
+  assert.equal(calls.length, 0)
+})
+
+test("/responses/get 不被强制 stream（只有根端点强制）", async () => {
+  const { relay, calls } = makeRelay(() => json({ id: "resp_1" }))
+  const res = await relay(`${BASE}/responses/get`, { method: "POST", body: JSON.stringify({ response_id: "resp_1" }) })
+  assert.equal(res.status, 200)
+  assert.equal(JSON.parse(calls[0].init.body).stream, undefined)
+})
+
+test("getAuth 抛错 → 503 credential_unavailable + kept（不回 401 把人踢下线）", async () => {
+  const relay = createRelay({
+    fetchImpl: async () => json({}),
+    getAuth: async () => {
+      throw new Error("host auth store locked")
+    },
+    keyOf,
+    userAgent: "t",
+  })
+  const res = await relay(`${BASE}/messages`, { method: "POST", body: "{}" })
+  assert.equal(res.status, 503)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.equal((await res.json()).error.code, "credential_unavailable")
+})
+
+test("聚合途中宿主取消 → 499，且上游 reader 被 cancel", async () => {
+  let cancelled = false
+  let pulls = 0
+  const ctrl = new AbortController()
+  const stream = new ReadableStream({
+    pull(c) {
+      pulls += 1
+      // 注意：不能用 setTimeout 制造取消——读流是纯微任务，定时器永远排不上队（会把上限 413 先撞出来）
+      if (pulls === 1) {
+        c.enqueue(new TextEncoder().encode('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}\n\n'))
+        ctrl.abort()
+      }
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  const { relay } = makeRelay(() => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }))
+  const res = await relay(`${BASE}/messages`, { method: "POST", body: JSON.stringify({ model: "gpt-6.1-sol" }), signal: ctrl.signal })
+  assert.equal(res.status, 499)
+  assert.equal((await res.json()).error.code, "cancelled")
+  assert.equal(cancelled, true)
+  assert.equal(pulls, 1)
+})
