@@ -13,6 +13,8 @@ const MIN_TESTS = 182
 const REQUIRED = [
   "tests/anthropic.test.mjs",
   "tests/audit-fixes.test.mjs",
+  "tests/audit2-cache.test.mjs",
+  "tests/audit2-stream.test.mjs",
   "tests/behavior.test.mjs",
   "tests/catalog.test.mjs",
   "tests/contract.test.mjs",
@@ -25,6 +27,9 @@ const REQUIRED = [
   "tests/selfcheck.test.mjs",
   "tests/usage.test.mjs",
 ]
+// 注：audit2-gates.test.mjs 是门禁元测试，其副本会排除自身，故不入 REQUIRED；
+// 它的存在性由 scripts/check.mjs 断言（删 meta 会被 check 抓到，副本不受影响）。
+// MIN_TESTS 保持 182：元测试 fixture 的断言锚定该基线，产品文件删除已由 REQUIRED 全覆盖。
 
 let failed = 0
 for (const f of REQUIRED) {
@@ -38,19 +43,26 @@ if (failed === 0) console.log(`  ✓ 必需测试文件齐全（${REQUIRED.lengt
 const present = readdirSync(path.join(root, "tests")).filter((n) => n.endsWith(".test.mjs")).length
 console.log(`  · tests/ 下共 ${present} 个测试文件`)
 
-const res = spawnSync(process.execPath, ["--test"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+const res = spawnSync(process.execPath, ["--test", "--test-reporter=spec"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
 const out = `${res.stdout ?? ""}${res.stderr ?? ""}`
 process.stdout.write(out)
 
+// 只认「子进程 stdout 里最后一份 runner 摘要」：测试自身 console.log 顶格打印
+// `ℹ tests 9999` 就能骗过首次匹配（本文件的副本测试就会顶格打印子进程输出），
+// stderr 拼接在末尾同理。取 stdout 末份摘要 +分项自洽，堵住伪造计数。
+const stdout = res.stdout ?? ""
+const marks = [...stdout.matchAll(/^\u2139 tests (\d+)$/gm)]
+const summary = marks.length ? stdout.slice(marks[marks.length - 1].index) : ""
 const num = (label) => {
-  const m = out.match(new RegExp(`^\\u2139 ${label} (\\d+)$`, "m"))
+  const m = summary.match(new RegExp(`^\\u2139 ${label} (\\d+)$`, "m"))
   return m ? Number(m[1]) : null
 }
 const total = num("tests")
 const pass = num("pass")
 const fail = num("fail")
+const breakdown = ["pass", "fail", "cancelled", "skipped", "todo"].map(num)
 
-let bad = 0
+let bad = failed
 if (!res || res.status !== 0) bad += 1
 if (total === null || total < MIN_TESTS) {
   console.error(`  ✗ 实际运行 ${total ?? 0} 条测试，低于基线 ${MIN_TESTS}（删除回归锁会在这里暴露）`)
@@ -62,8 +74,12 @@ if (fail === null || fail !== 0) {
   console.error(`  ✗ fail = ${fail ?? "unknown"}`)
   bad += 1
 }
-if (pass !== null && total !== null && pass !== total) {
-  console.error(`  ✗ pass ${pass} ≠ tests ${total}`)
+if (pass === null || total === null || pass !== total) {
+  console.error(`  ✗ pass ${pass ?? "unknown"} ≠ tests ${total ?? "unknown"}`)
+  bad += 1
+}
+if (total !== null && breakdown.every((v) => v !== null) && breakdown.reduce((a, b) => a + b, 0) !== total) {
+  console.error(`  ✗ 摘要分项之和 ${breakdown.reduce((a, b) => a + b, 0)} ≠ tests ${total}（计数被污染）`)
   bad += 1
 }
 if (bad === 0) console.log("  ✓ 测试门禁通过")

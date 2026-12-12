@@ -88,6 +88,9 @@ node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 | `tests/models.test.mjs` | 模型表形状门禁：静态/动态同源、五类布尔、limit 合法、上限覆盖环境变量 |
 | `tests/patches-012.test.mjs` | 字节级护栏（UTF-8 计数）、调用方取消传播、额度 TTL 与瞬态文案、Responses 空 output 回填 |
 | `tests/redfix.test.mjs` | 红队复核轮：坏帧容错、completed 空壳回填、挂起 read 上的 abort、带内 8 类错误码表、content-type 漂移、`used` 百分比、目录/额度取消隔离 |
+| `tests/audit2-cache.test.mjs` | 第二轮：200 错误信封（额度/目录）、单飞取消隔离、硬 deadline、迟到 body cancel、preabort 零上游、TimeoutError 失败 TTL、原型键、坏日期、缓存克隆隔离 |
+| `tests/audit2-stream.test.mjs` | 第二轮：reasoning/message 壳保正文、partial completed 回填、UTF-8 跨分片、flush-once、工具参数 delta、JSON 与 SSE 往返 |
+| `tests/audit2-gates.test.mjs` | 第二轮门禁元测试：真实门禁副本正控/删除/pass 摘要缺失/伪造摘要/失败传播、SVG 真入口与解析矩阵、verify-release 装机字节指纹双分支 |
 
 源码结构：`index.mjs`（装配）→ `src/provider.mjs`（模型与协议分叉）→ `src/relay.mjs`（强制流式与错误归一）→ `src/{anthropic,responses,sse}.mjs`（SSE 聚合）→ `src/{catalog,usage,errors}.mjs`（目录/额度/错误）。
 

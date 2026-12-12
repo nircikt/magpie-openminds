@@ -8,7 +8,8 @@
 //
 // 铁律：厂商报了 used 就原样给（漏报会把耗尽账号排到队首）；没报就省略，绝不填 0。
 // 读不到 ≠ 账号失效：只有错误体里的码确实是账号级才 expired，其它一律 kept。
-import { isAuthCode, codeOf, parseJsonSafe, readTextBounded } from "./errors.mjs"
+// HTTP 200 也可能是错误信封（new-api 栈常态）：必须归一，不能当成功缓存 60s。
+import { isAuthCode, codeOf, parseJsonSafe, readTextBounded, isErrorEnvelope, normalizeVendorError } from "./errors.mjs"
 
 const TIMEOUT_MS = 10_000
 // 契约：成功结果可以长缓存（宿主一次渲染会连问多次），失败要短缓存（否则站点恢复后卡片还空着）。
@@ -31,13 +32,24 @@ function quotaWindow(name, limit, used, extra = {}) {
   const pct = usedPercent(used, limit)
   return { name, limit, unit: "USD", span: 0, ...(pct === undefined ? {} : { used: pct }), ...(used === null ? {} : { amount: used }), ...extra }
 }
+
+// 原型键安全：constructor/toString/__proto__ 不能从对象原型继承出函数/对象当名字。
+const WINDOW_NAMES = new Map([["5h", "5 小时"], ["1d", "今日"], ["7d", "本周"]])
 function windowName(id) {
-  return { "5h": "5 小时", "1d": "今日", "7d": "本周" }[id] ?? String(id)
+  const key = String(id ?? "")
+  return WINDOW_NAMES.get(key) ?? key
 }
 
 function isoOf(v) {
   const n = num(v)
-  if (n === null) return typeof v === "string" && v.trim() ? v.trim() : undefined
+  if (n === null) {
+    // 字符串日期必须真实有效才采纳；坏值省略。有效值保留原样（不强行重规范化，避免改写厂商口径）。
+    if (typeof v === "string" && v.trim()) {
+      const ms = Date.parse(v.trim())
+      return Number.isNaN(ms) ? undefined : v.trim()
+    }
+    return undefined
+  }
   // <1e11 当秒，否则当毫秒
   const ms = n < 1e11 ? n * 1000 : n
   const d = new Date(ms)
@@ -110,86 +122,120 @@ function cancelledResult() {
   return { windows: [], signIn: "kept", error: "cancelled" }
 }
 
-function withCallerAbort(promise, signal) {
-  if (!signal) return promise
-  if (signal.aborted) return Promise.resolve(cancelledResult())
+function cloneUsage(out) {
+  return structuredClone(out)
+}
+
+function isCancel(err) {
+  return err?.name === "AbortError" || err?.code === "ABORT_ERR"
+}
+
+function abortError(reason) {
+  return reason instanceof Error ? reason : new DOMException(String(reason ?? "aborted"), "AbortError")
+}
+
+const defaultCache = new Map()
+
+export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs = TIMEOUT_MS, cache, force = false }) {
+  if (!key) return { windows: [] }
+  if (signal?.aborted) return cancelledResult() // preabort：不发上游请求
+  const store = cache ?? defaultCache
+  const ikey = `inflight:${key}`
+  const hit = store.get(key)
+  if (!force && hit && Date.now() - hit.at < (hit.failed ? FAIL_TTL_MS : OK_TTL_MS)) return cloneUsage(hit.value)
+  let entry = store.get(ikey)
+  if (!entry) {
+    entry = startUsageTask({ fetchImpl, key, userAgent, timeoutMs, store })
+    store.set(ikey, entry)
+  }
+  const out = await joinUsage(entry, signal, store, ikey)
+  return cloneUsage(out)
+}
+
+// 共享任务只绑内部 ctrl + 硬 deadline race；调用方 signal 不进共享 promise。
+function startUsageTask({ fetchImpl, key, userAgent, timeoutMs, store }) {
+  const ctrl = new AbortController()
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      ctrl.abort(new DOMException("usage timeout", "TimeoutError"))
+      reject(new DOMException("usage timeout", "TimeoutError"))
+    }, timeoutMs)
+  })
+  const run = (async () => {
+    const res = await fetchImpl("https://openminds.one/v1/usage", {
+      method: "GET",
+      headers: { authorization: `Bearer ${key}`, "x-api-key": key, "user-agent": userAgent, "accept-encoding": "identity" },
+      signal: ctrl.signal,
+    })
+    if (!res.ok) {
+      const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000, signal: ctrl.signal })
+      const body = parseJsonSafe(text)
+      let msg = `OpenMinds ${res.status}`
+      if (body) msg = body?.error?.message ?? body?.message ?? (typeof body?.error === "string" ? body.error : msg)
+      const code = body ? codeOf(body) : ""
+      const expired = res.status === 401 && isAuthCode(code)
+      const retryAfter = res.headers.get("retry-after")
+      const transient = res.status === 429 || res.status >= 500
+      const suffix = transient && retryAfter ? `（${retryAfter}s 后可重试）` : ""
+      return { windows: [], signIn: expired ? "expired" : "kept", error: msg + suffix, __failed: true }
+    }
+    const text = await readTextBounded(res, { maxBytes: 512 * 1024, timeoutMs, signal: ctrl.signal })
+    const payload = parseJsonSafe(text)
+    if (!payload) return { windows: [], signIn: "kept", error: "额度接口返回无法解析", __failed: true }
+    // HTTP 200 错误信封：归一后按失败短缓存，鉴权类才 expired，绝不抹成干净空窗清掉 lapsed。
+    if (isErrorEnvelope(payload)) {
+      const norm = normalizeVendorError(200, payload)
+      return { windows: [], signIn: norm.signIn === "expired" ? "expired" : "kept", error: norm.message, __failed: true }
+    }
+    return mapUsage(payload)
+  })()
+  run.catch(() => {})
+  const promise = Promise.race([run, deadline])
+    .then((out) => {
+      const failed = out.__failed === true
+      const value = failed ? { windows: out.windows, signIn: out.signIn, error: out.error } : out
+      store.set(key, { at: Date.now(), value, failed })
+      return value
+    })
+    .catch((err) => {
+      // 用户取消（AbortError）不写缓存；内部超时/网络错误按失败短缓存，下一轮 5s 后重试。
+      if (isCancel(err)) return cancelledResult()
+      const out = { windows: [], signIn: "kept", error: String(err?.message ?? err) }
+      store.set(key, { at: Date.now(), value: out, failed: true })
+      return out
+    })
+    .finally(() => {
+      clearTimeout(timer)
+    })
+  return { promise, ctrl, refs: 0 }
+}
+
+function joinUsage(entry, signal, store, ikey) {
+  entry.refs += 1
+  const release = () => {
+    entry.refs -= 1
+    if (entry.refs === 0) {
+      entry.ctrl.abort(abortError("cancelled"))
+      if (store.get(ikey) === entry) store.delete(ikey)
+    }
+  }
+  if (!signal) return entry.promise.finally(release)
+  if (signal.aborted) {
+    release()
+    return Promise.resolve(cancelledResult())
+  }
   return new Promise((resolve) => {
-    let settled = false
+    let done = false
     const finish = (v) => {
-      if (settled) return
-      settled = true
-      signal.removeEventListener?.("abort", onAbort)
+      if (done) return
+      done = true
+      signal.removeEventListener("abort", onAbort)
+      release()
       resolve(v)
     }
     const onAbort = () => finish(cancelledResult())
     signal.addEventListener("abort", onAbort, { once: true })
-    promise.then(finish, () => finish(cancelledResult()))
+    entry.promise.then(finish, () => finish(cancelledResult()))
   })
 }
-
-export async function readUsage({ fetchImpl, key, userAgent, signal, timeoutMs = TIMEOUT_MS, cache, force = false }) {
-  if (!key) return { windows: [] }
-  // 宿主会在一次渲染里连问多次额度：短 TTL + inflight 去重，避免把站点打成 429。
-  const store = cache ?? defaultCache
-  const hit = store.get(key)
-  if (!force && hit && Date.now() - hit.at < (hit.failed ? FAIL_TTL_MS : OK_TTL_MS)) return withCallerAbort(Promise.resolve(hit.value), signal)
-  const running = store.get(`inflight:${key}`)
-  if (running) return withCallerAbort(running, signal)
-
-  // 共享任务只绑自己的超时 ctrl：调用方 signal 不进共享 promise，
-  // 否则第一个调用方取消会把搭车方一起打成 aborted（并把失败写进缓存）。
-  const task = (async () => {
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(new Error("usage timeout")), timeoutMs)
-    try {
-      const res = await fetchImpl("https://openminds.one/v1/usage", {
-        method: "GET",
-        headers: { authorization: `Bearer ${key}`, "x-api-key": key, "user-agent": userAgent, "accept-encoding": "identity" },
-        signal: ctrl.signal,
-      })
-      if (!res.ok) {
-        const text = await readTextBounded(res, { maxBytes: ERR_BYTES, timeoutMs: 5000 })
-        const body = parseJsonSafe(text)
-        let msg = `OpenMinds ${res.status}`
-        if (body) msg = body?.error?.message ?? body?.message ?? (typeof body?.error === "string" ? body.error : msg)
-        // 站点可把 /v1/usage 整个关掉（实测 404 unsupported_endpoint：
-        // "This service only supports Codex CLI, Claude Code and Gemini CLI."）。
-        // 额度读不到不是账号失效：只有错误体自己说是账号级才算 expired。
-        const code = body ? codeOf(body) : ""
-        const expired = res.status === 401 && isAuthCode(code)
-        // 429/5xx 是瞬态：文案里带上 retry-after，方便用户知道「等多久再看」；但绝不标 expired。
-        const retryAfter = res.headers.get("retry-after")
-        const transient = res.status === 429 || res.status >= 500
-        const suffix = transient && retryAfter ? `（${retryAfter}s 后可重试）` : ""
-        const out = { windows: [], signIn: expired ? "expired" : "kept", error: msg + suffix }
-
-        store.set(key, { at: Date.now(), value: out, failed: true })
-        return out
-      }
-      const text = await readTextBounded(res, { maxBytes: 512 * 1024, timeoutMs })
-      const payload = parseJsonSafe(text)
-      if (!payload) {
-        const out = { windows: [], signIn: "kept", error: "额度接口返回无法解析" }
-        store.set(key, { at: Date.now(), value: out, failed: true })
-        return out
-      }
-      const out = mapUsage(payload)
-      store.set(key, { at: Date.now(), value: out, failed: false })
-      return out
-    } catch (err) {
-      // 超时 ctrl 触发（AbortError）不是账号问题：不写失败缓存，下一轮立刻重试。
-      if (err?.name === "AbortError" || /abort/i.test(err?.message ?? "")) return cancelledResult()
-      // 网络/超时：读不到额度，账号本身没被判死
-      const out = { windows: [], signIn: "kept", error: String(err?.message ?? err) }
-      store.set(key, { at: Date.now(), value: out, failed: true })
-      return out
-    } finally {
-      clearTimeout(timer)
-      store.delete(`inflight:${key}`)
-    }
-  })()
-  store.set(`inflight:${key}`, task)
-  return withCallerAbort(task, signal)
-}
-
-const defaultCache = new Map()

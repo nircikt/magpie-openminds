@@ -143,7 +143,8 @@ async function collectStream(res, { protocol, idleMs, model, signal, log = () =>
       } catch (err) {
         // 真实 undici 语义：abort 落在挂起的 body.read() 上时直接以 AbortError 拒绝；
         // 必须在异常落点就归 499，不能等循环顶部，否则取消会被误记成 502 aggregate_failed。
-        if (signal?.aborted || err?.name === "AbortError" || /abort/i.test(err?.message ?? "")) {
+        // 只认结构化取消信号；；上游错误文案里带 "aborted" 字样（如服务端主动断流）不是用户取消。
+        if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
           throw new ApiError(499, "cancelled", "请求已取消")
         }
         throw err

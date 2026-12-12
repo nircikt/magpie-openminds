@@ -103,7 +103,17 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
             fetch: () => errorResponse(401, "sign_in_required", "请先登录 OpenMinds", { "x-magpie-sign-in": "expired" }),
           }
         }
-        const auth = await getAuth()
+        let auth
+        try {
+          auth = await getAuth()
+        } catch (err) {
+          // 凭据存储瞬态故障：受控 503 + kept，不抛裸异常炸宿主，也不误标 expired 踢人下线。
+          return {
+            baseURL: BASE,
+            headers: { "user-agent": USER_AGENT },
+            fetch: () => errorResponse(503, "credential_unavailable", `读取凭据失败：${err?.message ?? err}`, { "x-magpie-sign-in": "kept" }),
+          }
+        }
         if (!keyOf(auth)) {
           // 未登录必须显式 401 + X-Magpie-Sign-In: expired，返回 {} 会让宿主拿占位 key 直连上游
           return {
@@ -118,7 +128,15 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       },
 
       async usage(getAuth, _provider, opts = {}) {
-        const auth = typeof getAuth === "function" ? await getAuth().catch(() => null) : null
+        let auth = null
+        if (typeof getAuth === "function") {
+          try {
+            // await 同时覆盖同步返回、同步抛错、Promise reject；.catch() 对同步 getter 会 TypeError。
+            auth = await getAuth()
+          } catch (err) {
+            return { windows: [], signIn: "kept", error: `读取凭据失败：${err?.message ?? err}` }
+          }
+        }
         const key = keyOf(auth)
         if (!key) return { windows: [] }
         return readUsage({

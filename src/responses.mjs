@@ -13,6 +13,7 @@ export function createResponsesAggregator() {
   const textByIndex = new Map()
   const refusalByIndex = new Map()
   const items = new Map()
+  const argumentsByIndex = new Map()
   // content_index 是同一 item 内多个 content part 的区别位；只按 output_index 合并会把多段拼成一段。
   const partKey = (d) => `${Number(d.output_index) ?? d.output_index}:${Number.isFinite(d.content_index) ? d.content_index : 0}`
 
@@ -45,6 +46,18 @@ export function createResponsesAggregator() {
           if (Number.isFinite(data.output_index) && typeof data.delta === "string") {
             const k = partKey(data)
             refusalByIndex.set(k, (refusalByIndex.get(k) ?? "") + data.delta)
+          }
+          break
+        case "response.function_call_arguments.delta":
+          if (Number.isFinite(data.output_index) && typeof data.delta === "string") {
+            const k = data.output_index
+            argumentsByIndex.set(k, (argumentsByIndex.get(k) ?? "") + data.delta)
+          }
+          break
+        case "response.function_call_arguments.done":
+          // 终局完整参数优先；只有 delta 的网关仍可从 argumentsByIndex 回填。
+          if (Number.isFinite(data.output_index) && typeof data.arguments === "string") {
+            argumentsByIndex.set(data.output_index, data.arguments)
           }
           break
         case "response.completed":
@@ -84,41 +97,97 @@ export function createResponsesAggregator() {
           partsByItem.get(oi).set(ci, slot)
         }
         for (const i of items.keys()) if (!outIdx.has(i)) outIdx.add(i)
+        // 按 output_index 定位（保留空洞），供与 completed.output 逐位合并；
+        // 无 completed 的冷路径在返回前过滤空洞，保证 JSON 里没有 null 项。
         const output = []
         for (const idx of [...outIdx].sort((a, b) => a - b)) {
           const item = items.get(idx) ?? { type: "message", role: "assistant" }
-          // 只有 message item 才有 content；function_call / reasoning 等保持原样。
+          // 只有 message item 才有 content；function_call 要拼回 arguments，reasoning 保持原样。
           if (item.type && item.type !== "message") {
-            output.push(item)
+            const args = argumentsByIndex.get(idx)
+            output[idx] = item.type === "function_call" && typeof args === "string" && args && !item.arguments
+              ? { ...item, arguments: args }
+              : item
             continue
           }
           const parts = [...(partsByItem.get(idx) ?? new Map()).entries()].sort((a, b) => a[0] - b[0])
           if (!parts.length) {
-            output.push(item)
+            output[idx] = item
             continue
           }
           const content = parts.map(([, p]) =>
             typeof p.refusal === "string" && p.refusal ? { type: "refusal", refusal: p.refusal } : { type: "output_text", text: p.text ?? "" },
           )
-          output.push({ ...item, content })
+          output[idx] = { ...item, content }
         }
         return { ...base, status: incomplete ? "incomplete" : "completed", output }
       }
       if (completed) {
-        const hasReadableOutput = (o) => Array.isArray(o) && o.some((item) => {
-          if (!item || typeof item !== "object") return false
-          if (item.type && item.type !== "message") return true
-          return Array.isArray(item.content) && item.content.some((part) => part && typeof part === "object"
-            && ((typeof part.text === "string" && part.text.trim()) || (typeof part.refusal === "string" && part.refusal.trim())))
-        })
-        // 标准形态：completed 带真正可读 output，直接用它（权威）。
-        // 少数网关只回壳对象/空 content，正文全靠 delta：此时必须回填，否则静默 200 空回答。
-        if (hasReadableOutput(completed.output)) return completed
+        const readableText = (item) => Array.isArray(item?.content) && item.content.some((p) =>
+          p && typeof p === "object" && ((typeof p.text === "string" && p.text.trim()) || (typeof p.refusal === "string" && p.refusal.trim())))
+        // completed 完整可读时原样返回（对象身份保持，权威路径不二次次次拼装）。
+        // 只有「壳/空 content/缺 item」才需要与 delta 累积合并。
+        const deltaIdx = new Set()
+        for (const k of [...textByIndex.keys(), ...refusalByIndex.keys()]) deltaIdx.add(Number(String(k).split(":")[0]))
+        for (const k of argumentsByIndex.keys()) deltaIdx.add(k)
+        const covered = Array.isArray(completed.output)
+          && [...deltaIdx].every((i) => Number.isInteger(i) && i >= 0 && i < completed.output.length)
+        const completeOutput = covered
+          && completed.output.length > 0
+          && completed.output.every((item, idx) => {
+            if (!item || typeof item !== "object") return false
+            if (item.type && item.type !== "message") {
+              // function_call 的 arguments 为空但 delta 已拼出参数时，仍需合并回填。
+              if (item.type === "function_call") {
+                const args = argumentsByIndex.get(idx)
+                return !(typeof args === "string" && args && !item.arguments)
+              }
+              return true
+            }
+            return readableText(item)
+          })
+        const anyDelta = textByIndex.size > 0 || refusalByIndex.size > 0 || argumentsByIndex.size > 0
+        if (completeOutput) return completed
+        if (!Array.isArray(completed.output) && !anyDelta) return completed
         const filled = build(completed)
-        return filled.output.length ? filled : completed
+        const mergeItem = (authoritative, supplement) => {
+          if (!authoritative) return supplement
+          if (!supplement) return authoritative
+          const authType = authoritative.type
+          const supType = supplement.type
+          if (authType && authType !== "message") {
+            // function_call：completed 参数为空时用 delta 拼回的参数补
+            if (authType === "function_call" && typeof supplement.arguments === "string" && supplement.arguments && !authoritative.arguments) {
+              return { ...authoritative, arguments: supplement.arguments }
+            }
+            return authoritative
+          }
+          if (supType && supType !== "message") return authoritative
+          const existing = Array.isArray(authoritative.content) ? authoritative.content : []
+          const additions = Array.isArray(supplement.content) ? supplement.content : []
+          const content = [...existing]
+          for (let i = 0; i < additions.length; i += 1) {
+            const part = additions[i]
+            const prior = content[i]
+            if (!prior) content[i] = part
+            else if (prior && typeof prior === "object" && part && typeof part === "object") {
+              const hasText = typeof prior.text === "string" && prior.text.length > 0
+              const hasRefusal = typeof prior.refusal === "string" && prior.refusal.length > 0
+              if (!hasText && !hasRefusal) content[i] = { ...prior, ...part }
+            }
+          }
+          return { ...authoritative, ...(!Array.isArray(authoritative.content) ? supplement : {}), content }
+        }
+        const authoritative = Array.isArray(completed.output) ? completed.output : []
+        const supplemental = Array.isArray(filled.output) ? filled.output : []
+        const length = Math.max(authoritative.length, supplemental.length)
+        const output = Array.from({ length }, (_, index) => mergeItem(authoritative[index], supplemental[index]))
+          .filter((item) => item !== undefined && item !== null)
+        return { ...completed, output }
       }
       // 没收到 completed：用已有片段拼一个最小可用对象，但标记 incomplete，调用方决定是否按失败处理。
-      return build(created ?? { id: "resp_openminds", object: "response", status: "completed" })
+      const cold = build(created ?? { id: "resp_openminds", object: "response", status: "completed" })
+      return { ...cold, output: cold.output.filter((item) => item !== undefined && item !== null) }
     },
     get completed() { return sawCompleted },
     get incomplete() { return incomplete },

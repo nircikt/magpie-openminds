@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.1.4
+
+第二轮全面自检：对着 0.1.3 已发布二进制再打一遍，确认 12 类缺陷（含 1 个 P1）并全部修掉，
+测试 182 → 231（新增 3 份审计回归锁 49 条），门禁本身也补了 4 处假绿向量。
+所有修复均经变异验证：新回归锁在 0.1.3 旧源码上 28/36 红、门禁元测试在旧脚本上 6/9 红；
+Node 24.21.0 与 Node 22.24.0 双运行时全量门禁 + check 均 exit 0。
+
+### 修复（按严重度）
+
+- **P1 上游服务端断流被误判用户取消（499）**：`collectStream` 用 `/abort/i.test(err.message)` 判取消，上游错误文案里带 "aborted" 字样（如 `upstream transaction aborted by server`）会被当成用户取消落 499 `cancelled`，既不 cancel body 也不如实报上游故障。改为只认结构化信号 `signal.aborted || err.name === "AbortError" || err.code === "ABORT_ERR"`；服务端断流回归 502 类并保留原文。catalog/usage 同型 `/abort/i` 一并移除（内部 `TimeoutError` 不再被误判取消而跳过失败缓存）。
+- **P2 HTTP 200 错误信封被当成功额度缓存 60s**：`/v1/usage` 回 `200 + {success:false,code:"INVALID_API_KEY"}`（new-api 栈常态）时，原逻辑映射成 `{windows:[]}` 干净空窗、无 `error`/`signIn`，按成功缓存 60s，账号失效被静默抹掉。现在解析信封归一：鉴权类才 `signIn:"expired"`，其余 `kept` + 上游 message，按失败短缓存 5s。
+- **P2 200 错误信封被当成功模型目录缓存 10min**：catalog 同样把 `{success:false,code:...}` 当 live 目录（`FELL_BACK=false`）。现在 `isErrorEnvelope` 命中即抛错走静态兜底 + 失败短 TTL。
+- **P2 目录单飞共享首个调用方 signal，取消毒化搭车方**：A 取消会掐断 B 的共享 fetch；搭车方取消不即时；拿到响应头后取消既不落定也不 cancel body。重写为引用计数共享任务：共享 fetch 只绑内部 `AbortController` + 硬 deadline，每个调用方 signal 只进各自 race；引用归零才 abort 内部并 cancel body，仍有搭车方时只让该调用方即时退出。取消后同步摘除 inflight（带世代守卫），下一次读取重新打上游而非复用已取消任务。
+- **P2 内部超时只 abort 不 race，传输忽略 signal 时调用方永不落定**：catalog/usage 改为 `Promise.race([run, deadline])`，到点必落定；迟到响应（传输忽略 signal）经 `readTextBounded` 的 signal 支持立即 cancel body，不留挂死连接。
+- **P2 Responses `reasoning`/`message` 空壳吞掉 delta、`function_call_arguments.delta` 被忽略**：completed 带 `[{type:"reasoning"},{type:"message",content:[]}]` 时原「非 message 即可读」判定把真实正文 `AB` 吞掉；工具参数 delta 完全没累积，`arguments` 恒空。现在按 `output_index` 定位合并（保留空洞、逐位回填），完整可读的 completed 仍原样透传返回（对象身份不变）；`function_call_arguments.delta/done` 按 index 累积拼回 `arguments`。
+- **P2 loader/usage 的 `getAuth()` 异常未受控**：loader 裸 `await getAuth()` 抛错会炸宿主；usage 用 `getAuth().catch()` 对同步 getter 直接 `TypeError`、对 reject 静默空窗。两处统一 `try { await getAuth() } catch`：loader 给受控 503 `credential_unavailable` + `kept`，usage 给可见 `error` + `kept`，绝不误标 expired。
+- **P3 目录数值/名称类型污染**：`context_length:true→1`、`[7]→7`、`name:{text:…}` 泄漏对象。改为只认有限 number 或非空纯数字字符串，名称只取非空字符串，缓存返回深拷贝（保留 `FELL_BACK` symbol）杜绝引用外泄。
+- **P3 额度窗口名原型键、坏日期透传**：`windowName` 对象字面量查表会被 `constructor`/`__proto__` 命中原型函数/对象；改 `Map`。`isoOf("not-a-date")` 原样透传；改为 `Date.parse` 校验，坏值省略，有效字符串保留原口径。
+
+### 门禁
+
+- **缺必需文件却 exit 0**：`failed` 计数没并进最终 `bad`，删掉必需测试文件仍打印「门禁通过」。现在 `bad = failed` 起步。
+- **Node 22 默认 TAP 摘要解析信封析不到**：`node --test` 在 Node 22 默认 TAP（`# tests`）、Node 24 默认 spec（`ℹ tests`），原门禁只认 spec → Node 22 实跑 182 全绿却报「实际运行 0 条」exit 1。现在固定 `--test-reporter=spec`。
+- **伪造 runner 摘要假绿**：测试自身顶格 `console.log("ℹ tests 9999")` 能骗过首次匹配。改为只取子进程 stdout 末份摘要 + `pass+fail+cancelled+skipped+todo === tests` 自洽校验。
+- **SVG 只做开闭标签正则**：`<svg …><g></svg>` 这类错配也判「结构完整」。新增 `scripts/svg-check.mjs` 严格子集栈校验（单根 + xmlns、标签配对、属性带引号且去重、拒 `on*`/script/DOCTYPE/注释、实体白名单、拒 `]]>`）。
+- **verify-release 不验装机字节**：同版本同 HEAD 下把装机 `index.mjs` 换成抛错模块仍 `RESULT: 0 fail`。新增运行时指纹（`package.json`/`index.mjs`/`src/**` 排序 + 长度 framing SHA-256），local 与 github 两分支都比源码↔装机。
+- **回归锁收编**：`audit2-cache`/`audit2-stream` 进 gate REQUIRED（15 文件）；门禁元测试 `audit2-gates` 因副本排除自身不入 REQUIRED，改由 check 断言存在性。
+
+### 测试
+
+- 新增 `tests/audit2-cache.test.mjs`（26 条）：200 信封额度/目录、单飞取消隔离、硬 deadline、迟到 body cancel、preabort 零上游、TimeoutError 失败 TTL、原型键、坏日期、缓存克隆隔离。
+- 新增 `tests/audit2-stream.test.mjs`（10 条）：reasoning/message 壳保正文、partial completed 回填、UTF-8 跨分片、flush-once、`[DONE]`、Anthropic 工具 delta、Responses 工具参数 delta、JSON↔SSE 往返。
+- 新增 `tests/audit2-gates.test.mjs`（13 条）：真实门禁副本正控/删除/pass 摘要缺失/伪造摘要/失败传播、SVG 真入口 + 解析信封析矩阵、verify-release local/github 正控→变异负控。
+
 ## 0.1.3
 
 红队复核轮：三路独立红队（契约 / 协议 / 测试门禁）对着 0.1.2 实际二进制打，
@@ -7,20 +41,20 @@
 
 ### 修复（按严重度）
 
-- **P1 `log is not defined`：一帧坏 data 毁掉整段回答（502）**。`collectStream` 里「未解析帧」告警引用了闭包外的 `log`，任何上游发来的非 JSON `data:` 行（`data: ping`、`data: [DONE] ` 带尾空格、被截断的 JSON）都会抛 `ReferenceError` → 502 `aggregate_failed`，而正文其实已经在缓冲里。改为把 `log` 作为参数传入，并用可注入的空函数兜底；告警绝不再成为失败点。
+- **P1 `log is not defined`：一帧坏 data 毁掉整段回答（502）**。`collectStream` 里「未解析信封析帧」告警引用了闭包外的 `log`，任何上游发来的非 JSON `data:` 行（`data: ping`、`data: [DONE] ` 带尾空格、被截断的 JSON）都会抛 `ReferenceError` → 502 `aggregate_failed`，而正文其实已经在缓冲里。改为把 `log` 作为参数传入，并用可注入的空函数兜底；告警绝不再成为失败点。
 - **P1 `windows[].used` 传了 USD 绝对值**：宿主把 `used` 当**百分比**（0–100）渲染与排序。limit 3 / used 3 的耗尽窗口原显示 `3%`，且 `used >= 98` 的「最后消耗」判定永不触发。现在 `used = used/limit*100`（保留 2 位、夹在 0–100），绝对值另放 `amount`。
 - **P1 死 key 报 `403 forbidden / kept`**：401 + `{"type":"error","error":{"type":"authentication_error"}}` 落进「模型级」降级分支，宿主永远不提示重新登录。`authentication_error` 纳入 `AUTH_CODES`，并把降级收窄到真正的模型/白名单码（`model_*` / `permission_error` / `forbidden` / "not available for this group"）。
 - **P2 `response.completed` 空壳 output 吞掉全部 delta**：原逻辑「`output` 非空就照抄」，而 `[{type:"message",content:[]}]`、`[{...text:""}]` 都是非空。改用 `hasReadableOutput()` 判定是否真有可读内容，空壳一律用 delta 回填。
 - **P2 abort 落在挂起的 `reader.read()` 上变 502**：真实的 `AbortError` 从 `read()` 抛出时，原来被当成聚合失败。现在映射为 499 `cancelled`。
 - **P2 带内 `invalid_request_error` / `permission_error` / `not_found_error` 全落 502**：站点强制流式，首字节之后的错误只能走带内帧，这三类原来没有码表映射，上下文超长/参数非法/分组受限都被宿主当上游故障重试。现在分别归一到 400 / 403 `kept` / 404 `kept`。
-- **P2 GET/`count_tokens` 分支吃 `content-type` 豁免**：`200 + {"code":"INVALID_API_KEY"}` 而 content-type 是 `text/plain`/`text/html` 时被当成功正文透传。改为不论 content-type 都解析并判错误信封。
+- **P2 GET/`count_tokens` 分支吃 `content-type` 豁免**：`200 + {"code":"INVALID_API_KEY"}` 而 content-type 是 `text/plain`/`text/html` 时被当成功正文透传。改为不论 content-type 都解析信封析并判错误信封。
 - **P3**：GET 分支带内 429 缺 `retry-after`；`text/plain` 伪 SSE 抢救路径丢 `x-magpie-sign-in` / `retry-after`；`codeOf` 把 `body.type`（如 `"message"`）当业务码，使合法空 content 被误判错误信封；目录读取出 `__proto__` id 会改模型表原型并拖垮整份目录；宿主取消目录请求会把静态兜底写进 30s 失败缓存；额度单飞共享首个调用方的 `signal`（发起方取消毒化搭车方）且取消会写 5s 失败缓存；额度手动刷新（`asked`/`printOnly`）不跳缓存。
 
 ### 门禁
 
 - **`node --test` 空目录也全绿**：新增 `scripts/gate-tests.mjs`（`npm test` 走它），断言必需 13 个测试文件齐全 + 运行条数 ≥ 182 基线 + `pass === tests`。删掉整份回归文件或清空 `tests/` 都会红。
 - **扫描器把自己豁免了**：`scripts/check.mjs` 与 `tests/contract.test.mjs` 原来互相排除，等于把最该扫的两个文件放过。现在用字符串拼接构造正则（避免自匹配），全量扫描 29 个文件，新增 `sk-` / `ghp_` / `xox` / `AKIA` / `Bearer` 五类凭据面。
-- **图标只做 base64 正则**：新增解码后 SVG 结构校验（必须以 `<svg` 开头、`</svg>` 收尾、属性都带引号）。
+- **图标只做 base64 正则**：新增解析信封码后 SVG 结构校验（必须以 `<svg` 开头、`</svg>` 收尾、属性都带引号）。
 - **`auth.maxConcurrency` 与 manifest 漂移**：新增一致性检查。
 - **CI**：加 `timeout-minutes: 15` 与 `concurrency`（同 ref 只跑最新），push 限定 `main`。
 
@@ -65,7 +99,7 @@
 - 修 `catalog.test.mjs` 语法错误与模型数量断言。
 - 修 relay TDZ（`isCountTokens` 在初始化前被引用）。
 - 修 `normalizeVendorError(200, rate_limit_error)` 被误判 502，改为 429。
-- 补 keepalive-only 僵死流检测、504 `incomplete_stream`/`incomplete_tool_call`、未解析帧告警、304/204 透传、`text/plain` SSE 抢救、429 `retry-after`。
+- 补 keepalive-only 僵死流检测、504 `incomplete_stream`/`incomplete_tool_call`、未解析信封析帧告警、304/204 透传、`text/plain` SSE 抢救、429 `retry-after`。
 
 ## 0.1.0
 

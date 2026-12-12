@@ -235,18 +235,26 @@ export function numOption(value, fallback) {
  * reader 直读 + 总时限 + 单块空闲上限 + maxBytes 真上限；超时/超限一律 cancel，
  * 返回已经读到的 prefix（让上游 code/message 不丢），不留挂死连接。
  */
-export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5000, idleMs = 2000 } = {}) {
+export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5000, idleMs = 2000, signal } = {}) {
   if (!res || typeof res.text !== "function") return ""
+  const cancelErr = () => (signal?.reason instanceof Error ? signal.reason : new DOMException("aborted", "AbortError"))
+  const cancelBody = () => { try { void res.body?.cancel?.(cancelErr())?.catch?.(() => {}) } catch { /* ignore */ } }
+  // 已取消（含迟到响应：deadline 先落定、传输忽略 signal 后才到达）立刻 cancel body 并抛 AbortError。
+  if (signal?.aborted) { cancelBody(); throw cancelErr() }
   if (!res.body || typeof res.body.getReader !== "function") {
     let timer
-    const guard = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(""), timeoutMs)
-    })
+    let onAbort
+    const guard = new Promise((resolve) => { timer = setTimeout(() => resolve(""), timeoutMs) })
+    const abortP = signal ? new Promise((_, reject) => {
+      onAbort = () => reject(cancelErr())
+      signal.addEventListener("abort", onAbort, { once: true })
+    }) : null
     try {
-      const text = await Promise.race([res.text().catch(() => ""), guard])
+      const text = await Promise.race([res.text().catch(() => ""), guard, ...(abortP ? [abortP] : [])])
       return typeof text === "string" ? text.slice(0, maxBytes) : ""
     } finally {
       clearTimeout(timer)
+      if (onAbort) signal.removeEventListener("abort", onAbort)
     }
   }
   const reader = res.body.getReader()
@@ -255,6 +263,7 @@ export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5
   let size = 0
   let done = false
   let timeoutTimer
+  let onAbort
   const deadline = new Promise((resolve) => {
     timeoutTimer = setTimeout(() => {
       if (!done) {
@@ -263,12 +272,17 @@ export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5
       }
     }, timeoutMs)
   })
+  const abortP = signal ? new Promise((_, reject) => {
+    onAbort = () => { void reader.cancel(cancelErr()).catch(() => {}); reject(cancelErr()) }
+    signal.addEventListener("abort", onAbort, { once: true })
+  }) : null
   try {
     for (;;) {
       let r
       try {
-        r = await Promise.race([reader.read(), deadline])
-      } catch {
+        r = await Promise.race([reader.read(), deadline, ...(abortP ? [abortP] : [])])
+      } catch (err) {
+        if (signal?.aborted) throw err
         break
       }
       if (r === "__timeout__" || !r) break
@@ -285,6 +299,7 @@ export async function readTextBounded(res, { maxBytes = 64 * 1024, timeoutMs = 5
   } finally {
     done = true
     clearTimeout(timeoutTimer)
+    if (onAbort) signal.removeEventListener("abort", onAbort)
     try {
       reader.releaseLock?.()
     } catch {

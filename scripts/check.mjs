@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // 交付自检：manifest / 图标 / 单一导出 / 契约字段 / U+FFFD 与本机路径
 // 全部动态 import 真实源码，不重抄表达式。
-import { readFileSync } from "node:fs"
+import { readFileSync, existsSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { validateSVGIcon } from "./svg-check.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"))
@@ -24,20 +25,13 @@ ok(pkg.engines?.node === ">=20", "engines.node >=20")
 ok(pkg.magpie?.name === "OpenMinds", "magpie.name = OpenMinds")
 ok(pkg.magpie?.providers?.openminds?.id === "openminds", "provider id = openminds")
 ok(/\+xml;base64,[A-Za-z0-9+/=]+$/.test(pkg.magpie?.icon ?? ""), "图标是合法 data: SVG")
-// 图标门不能只做正则：base64 之后必须是能解析的 SVG（属性缺引号也能过 base64 正则）
+// 无 XML 依赖：严格检查绘图 SVG 子集，不宣称支持完整 XML。
 {
-  const b64 = (pkg.magpie?.icon ?? "").replace(/^data:image\/svg\+xml;base64,/, "")
-  let svg = ""
-  let decoded = false
-  try {
-    svg = Buffer.from(b64, "base64").toString("utf8")
-    decoded = svg.includes("<svg") && svg.trimEnd().endsWith("</svg>")
-  } catch {
-    decoded = false
-  }
-  const unquoted = /\s[a-zA-Z-:]+=[^"'\s>]/.test(svg)
-  const strayLt = /<[^>]*<[^>]*>/.test(svg)
-  ok(decoded && !unquoted && !strayLt, "图标 base64 解码后是结构完整的 SVG（属性都带引号）")
+  const icon = pkg.magpie?.icon ?? ""
+  const b64 = icon.replace(/^data:image\/svg\+xml;base64,/, "")
+  const bytes = Buffer.from(b64, "base64")
+  const canonical = icon.startsWith("data:image/svg+xml;base64,") && bytes.toString("base64") === b64
+  ok(canonical && validateSVGIcon(bytes.toString("utf8")), "图标通过严格 SVG 子集校验（单根、标签配对、带引号且无重复属性）")
 }
 ok(!/localhost|127\.0\.0\.1/.test(JSON.stringify(pkg)), "manifest 无本机地址")
 
@@ -56,6 +50,11 @@ ok(plugin.provider.id === "openminds", "provider.id = openminds")
 ok(plugin.auth.maxConcurrency === pkg.magpie?.maxConcurrency, `auth.maxConcurrency 与 manifest 一致（${pkg.magpie?.maxConcurrency}）`)
 ok(typeof plugin.auth.usage === "function", "usage 存在")
 ok(plugin._internal?.PROVIDER === "openminds", "_internal.PROVIDER")
+
+console.log("== 回归锁存在性 ==")
+// 门禁元测试（audit2-gates）的副本会排除自身，故它不进 gate 的 REQUIRED；
+// 在这里断言存在，删除它会被 check 抓到，而 gate 副本不受影响。
+ok(existsSync(path.join(root, "tests/audit2-gates.test.mjs")), "门禁元测试 tests/audit2-gates.test.mjs 存在")
 
 console.log("== 模型形状 ==")
 const staticModels = plugin._internal.modelsForConfig()

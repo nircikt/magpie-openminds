@@ -13,12 +13,37 @@
 //   5. the Release tag commit == local HEAD     (Release built from that code)
 //   6. magpie has the plugin registered, on, and every declared provider switched on
 //      (trap #6: plugin on != provider on; provider off means every request 404s)
-//   7. the registered spec resolves to this version (local path or github sha)
+//   7. the registered spec resolves to this version (local path or github sha),
+//      with identical package.json / index.mjs / src/** runtime file bytes
 // Exit 0 only when every check passes.
 
 import { execFileSync } from "node:child_process"
-import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import { readFileSync, readdirSync, lstatSync } from "node:fs"
+import { join, isAbsolute } from "node:path"
+import { createHash } from "node:crypto"
+
+// Runtime release allowlist: compare the exact file set and bytes, independent
+// of docs/tests omitted by a package publisher. Never walk .git/node_modules.
+function runtimeFingerprint(dir) {
+  const files = ["package.json", "index.mjs"]
+  function walk(relative) {
+    for (const entry of readdirSync(join(dir, relative), { withFileTypes: true })) {
+      if ([".git", "node_modules"].includes(entry.name)) continue
+      const child = `${relative}/${entry.name}`
+      if (entry.isDirectory()) walk(child)
+      else if (entry.isFile()) files.push(child)
+      else throw new Error(`unsupported runtime file: ${child}`)
+    }
+  }
+  walk("src")
+  const hash = createHash("sha256")
+  for (const relative of files.sort()) {
+    if (!lstatSync(join(dir, relative)).isFile()) throw new Error(`runtime file is not regular: ${relative}`)
+    const bytes = readFileSync(join(dir, relative))
+    hash.update(`${relative}\0${bytes.length}\0`).update(bytes)
+  }
+  return hash.digest("hex")
+}
 
 const [repoDir, tagArg, specNeedle] = process.argv.slice(2)
 if (!repoDir) {
@@ -64,6 +89,15 @@ console.log("== 3. version agrees ==")
 const pkg = JSON.parse(readFileSync(join(repoDir, "package.json"), "utf8"))
 const want = tag.replace(/^v/, "")
 check(pkg.version === want, `package.json ${pkg.version} == ${want}`)
+let sourceFingerprint
+try { sourceFingerprint = runtimeFingerprint(repoDir) }
+catch (e) { bad("source runtime fingerprint failed: " + e.message) }
+const checkInstalledFingerprint = (dir) => {
+  try {
+    check(Boolean(sourceFingerprint) && runtimeFingerprint(dir) === sourceFingerprint,
+      "installed runtime files == source (package.json / index.mjs / src/** SHA-256)")
+  } catch (e) { bad("installed runtime fingerprint failed: " + e.message) }
+}
 
 console.log("== 4/5. GitHub Release ==")
 let remote = ""
@@ -104,7 +138,8 @@ try {
     const spec = parsed ? parsed[1].trim() : line.trim()
     const shown = parsed && parsed[2] ? (parsed[2].match(/(\d+\.\d+\.\d+)/) || [])[1] : undefined
     if (shown) check(shown === want, `magpie reports version ${shown} == ${want}`)
-    if (/^[A-Za-z]:[\\/]/.test(spec)) {
+    if (isAbsolute(spec) || /^[A-Za-z]:[\\/]/.test(spec)) {
+      checkInstalledFingerprint(spec)
       try {
         const installed = JSON.parse(readFileSync(join(spec, "package.json"), "utf8"))
         check(installed.version === want, `local-path spec version ${installed.version} == ${want}`)
@@ -134,7 +169,10 @@ try {
         }
       }
       if (!found) bad("installed package.json unreadable: " + candidates.join(" | "))
-      else check(found.pkg.version === want, `installed package version ${found.pkg.version} == ${want} (${found.dir})`)
+      else {
+        check(found.pkg.version === want, `installed package version ${found.pkg.version} == ${want} (${found.dir})`)
+        checkInstalledFingerprint(found.dir)
+      }
     }
     const provider = lines.slice(idx + 1).find((l) => /^\s+\S+\s+\(/.test(l))
     if (provider) ok("provider: " + provider.trim())
