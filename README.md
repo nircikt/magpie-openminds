@@ -34,8 +34,27 @@ key 存在 Magpie 原有的 plugin-auth 里，按 provider id `openminds` 隔离
 ## 模型与额度
 
 - 模型列表实时拉取 `GET /v1/models`，只显示**你这个 key 的分组**真正放行的 id（实测当前分组是 `gpt-6.1-sol`、`gpt-6-astra`）。失败时回退内置的同名两条。
-- 额度卡片兼容 `GET /v1/usage` 的既有字段（USD 余额 / 5h·1d·7d 限额）。**实测当前 key 分组下该端点已关闭**（404 `unsupported_endpoint`），所以卡片显示站点提示而不是数字；插件不会把「读不到额度」标成账号过期，也不会把未知用量填 0。
+- 额度卡片优先使用 `GET /v1/usage`；部分分组返回 404 `unsupported_endpoint` 时，使用已导入的官网会话读取每日额度、永久余额和 Astra。没有官网会话时显示说明；未知用量保持未知，官网会话到期不影响聊天 key。
 - 模型存在 ≠ 对你的分组可用：站内会按分组白名单过滤，`Model "xxx" is not available for this group` 属于分组级 404，只影响该模型。
+
+## 每日领取、升级与兑换
+
+在 OpenMinds 供应商设置卡片的 **每日领取与兑换** 区域，直接点击「每日补满」或「兑换福利码」进入对应操作面板；读取今日状态后，已领取显示「今日已补满」，不会重复 POST。原生密钥行仅由宿主渲染额度与签到，双入口通过同一设置卡片内的 provider panel 提供。面板默认使用本机端口 `3498`，只监听 loopback；插件选项 `uiPort` 可调整，`ui:false` 可关闭服务。
+
+1. 浏览器先登录 [OpenMinds 官网](https://openminds.one/custom/claim)，在面板选择对应聊天账号，再点「导入浏览器会话」。仅导入 OpenMinds origin 的票据，并调用官网身份接口验证。
+2. Chromium 磁盘会话可能落后于正在打开的页面。导入失败时，展开面板的会话 JSON 导入说明，从已登录页面复制当前会话再粘贴；凭据不会回显。多账号必须明确选择，聊天 key 始终保留原形状。
+3. 面板展示每日剩余、当日已用、永久余额、升级门槛与天数、下一档额度/RPM、Astra 累积余额及邀请奖励。规则全部读取服务端，不固定某一档数字。
+4. 「每日领取」是**补满到当前档位**，不是每天额外发固定金额。北京时间零点重置；当天已领、活动关闭或可补金额不足 `$0.01` 时不提交。每日余额不累积，永久余额另算。
+5. Astra 由站点按使用情况自动累计，不存在本插件额外手动领取 Astra 的操作。邀请奖励使用独立领取入口。
+6. 福利码输入后须确认再兑换，结果支持余额、并发数、订阅类型；兑换历史支持翻页。结果不确定时先查历史，插件会保留持久提交记录并阻止重复 POST，而不是超时后盲目重发。
+
+插件接入宿主每日签到调度，不创建额外常驻定时任务。官网页面加载只观察到 GET 状态请求；插件不会把「打开页面」当成已领取证据。
+
+同包工具：`claim_status`、`claim_daily`、`claim_rewards`、`redeem_code`、`redeem_history`、`import_browser_session`、`import_session`。兑换工具必须 `confirm:true`；没有确认时零提交。查询、签到与面板共享同一业务层和持久防重记录。
+
+官网 access/refresh 独立保存在 Magpie 配置目录的 sidecar，按账号槽位、聊天 key 指纹和官网 uid 绑定；Windows 使用当前用户 DPAPI 加密，其他平台使用受限文件权限。旧明文存档下次保存时迁移，Windows 上新建迁移备份也加密；更早的历史备份保留原格式。不要分享会话文件或其备份。API key 与官网会话是两套认证；官网续期失败不会把聊天账号标过期。
+
+详见 [协议与证据](docs/claim-protocol.md)。
 
 ## 可调参数
 
@@ -55,7 +74,7 @@ key 存在 Magpie 原有的 plugin-auth 里，按 provider id `openminds` 隔离
 | `sign_in_required` / 401 | 还没填 key；插件不会用空 key 去撞站点 |
 | 503 `credential_unavailable` | Magpie 自己读凭据失败（宿主侧瞬态）；插件特意不返回 401，避免把你踢下线，重试即可 |
 | 403 `permission_error` | key 所在**分组**不放行该端点（实测当前分组禁用 `/v1/messages`）。这是站内权限，不是账号失效，插件回 `signIn: kept` |
-| 额度卡片没有数字 | 站点关了 `/v1/usage`；这是站点行为，不影响聊天 |
+| 额度卡片没有数字 | 分组的 `/v1/usage` 已关闭时，在领取面板导入官网会话，再刷新额度；聊天仍走原 key |
 | 404 `model_unavailable` | 模型不在你的分组白名单里；换站内可用模型或调整 key 分组 |
 | 400 `stream_required` | 站点准入检查只接受流式；插件正常路径会自动把请求改成 `stream:true`；若仍出现，说明请求绕过了 relay 或插件版本过旧 |
 | 413 `request_too_large` / `response_too_large` / `sse_carry_too_large` | 请求体 > 16 MiB；非流式 SSE 聚合总量 > 4 MiB + 64 KiB（含事件壳余量），或解析器单行/帧数据 > 4 MiB（UTF-8 字节）。流式透传不做聚合大小检查；缩小输入或分段请求 |
@@ -76,7 +95,7 @@ node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 ```
 
 > PowerShell 与 cmd 都不会展开 `tests/*.test.mjs`，所以不要用 `node --test tests/*.test.mjs` 当门禁命令；CI 与本地都走 `npm test`。
-`node --test` 自身对「空目录 / 删掉整份测试文件」都返回 0，因此主门禁核对**运行条数**（当前基线 251）与必需文件清单；门禁元测试运行隔离副本时，会从副本基线中扣除被排除的 9 条元测试，避免把副本自身排除误报成回归。
+`node --test` 自身对「空目录 / 删掉整份测试文件」都返回 0，因此主门禁核对**运行条数**（当前基线 416）与必需文件清单；门禁元测试运行隔离副本时，会从副本基线中扣除被排除的 11 条元测试，避免把副本自身排除误报成回归。
 
 测试分层：
 

@@ -8,9 +8,9 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-// 主工作树基线：以当前实际全量测试数为下限，只许涨不许跌。
-// audit2-gates 的隔离副本会排除自身 9 条元测试，并在副本中同步扣减此基线。
-const MIN_TESTS = 251
+// 主工作树基线：稳定树全量实跑后只许涨不许跌。
+// audit2-gates 的隔离副本会排除自身，并按实际元测试数同步扣减此基线。
+const MIN_TESTS = 416
 const REQUIRED = [
   "tests/anthropic.test.mjs",
   "tests/audit-fixes.test.mjs",
@@ -28,6 +28,13 @@ const REQUIRED = [
   "tests/runtime.test.mjs",
   "tests/selfcheck.test.mjs",
   "tests/usage.test.mjs",
+  "tests/session.test.mjs",
+  "tests/session-crypto.test.mjs",
+  "tests/host-account.test.mjs",
+  "tests/integration-claim.test.mjs",
+  "tests/console-api.test.mjs",
+  "tests/panel.test.mjs",
+  "tests/panel-entry.test.mjs",
 ]
 // 注：audit2-gates.test.mjs 是门禁元测试，其副本会排除自身，故不入 REQUIRED；
 // 它的存在性由 scripts/check.mjs 断言（删 meta 会被 check 抓到，副本不受影响）。
@@ -62,6 +69,9 @@ const num = (label) => {
 const total = num("tests")
 const pass = num("pass")
 const fail = num("fail")
+const skipped = num("skipped")
+const cancelled = num("cancelled")
+const todo = num("todo")
 const breakdown = ["pass", "fail", "cancelled", "skipped", "todo"].map(num)
 
 let bad = failed
@@ -76,8 +86,14 @@ if (fail === null || fail !== 0) {
   console.error(`  ✗ fail = ${fail ?? "unknown"}`)
   bad += 1
 }
+// Coverage must execute on every supported platform. Platform-specific code paths use
+// injected runners in ordinary tests; OS integration probes run only on their own OS.
 if (pass === null || total === null || pass !== total) {
   console.error(`  ✗ pass ${pass ?? "unknown"} ≠ tests ${total ?? "unknown"}`)
+  bad += 1
+}
+if (skipped !== 0 || cancelled !== 0 || todo !== 0) {
+  console.error(`  ✗ 未执行测试：skipped=${skipped ?? "unknown"}, cancelled=${cancelled ?? "unknown"}, todo=${todo ?? "unknown"}`)
   bad += 1
 }
 if (total !== null && breakdown.every((v) => v !== null) && breakdown.reduce((a, b) => a + b, 0) !== total) {

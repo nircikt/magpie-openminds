@@ -35,10 +35,10 @@ test("package.json 的 magpie 元数据齐全且与代码常量一致", () => {
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
 })
 
-test("工厂返回 config/auth/provider/_internal 四项，且 config 是异步函数", async () => {
+test("工厂返回 provider 与同包 tools，且 config 是函数",  async () => {
   assert.equal(typeof factory, "function")
   const plugin = await factory({})
-  assert.deepEqual(Object.keys(plugin).sort(), ["_internal", "auth", "provider", "config"].sort())
+  assert.deepEqual(Object.keys(plugin).sort(), ["_internal", "auth", "provider", "config", "tool"].sort())
   assert.equal(typeof plugin.config, "function")
 })
 
@@ -133,6 +133,37 @@ test("keyOf 吃掉各种凭据形状，取不到时给空串（falsy，不返回
   for (const bad of [null, undefined, {}, { key: "   " }, 42]) {
     assert.ok(!keyOf(bad), `keyOf(${JSON.stringify(bad)}) 应为 falsy`)
   }
+})
+
+test("session crypto 的 Windows/POSIX 存储分支用注入 runner 跨平台验证（非系统 DPAPI 集成）", async () => {
+  const { protectSessionText, unprotectSessionText } = await import(new URL("src/session-crypto.mjs", root).href)
+  const input = JSON.stringify({ text: "测试é😀".repeat(20000), email: "fixture@example.invalid" })
+  const calls = []
+  const runner = async (operation, text, signal) => {
+    assert.notEqual(signal?.aborted, true)
+    calls.push(operation)
+    if (operation === "Protect") return Buffer.from(text, "utf8").toString("base64")
+    assert.equal(operation, "Unprotect")
+    return Buffer.from(text, "base64").toString("utf8")
+  }
+  for (const platform of ["win32", "linux", "darwin"]) {
+    calls.length = 0
+    const stored = await protectSessionText(input, { platform, runner })
+    if (platform === "win32") {
+      assert.notEqual(stored, input)
+      assert.deepEqual(calls, ["Protect"])
+    } else {
+      assert.equal(stored, input)
+      assert.deepEqual(calls, [])
+    }
+    assert.equal(await unprotectSessionText(platform === "win32" ? `dpapi:v1:${stored}` : stored, { platform, runner }), input)
+    assert.deepEqual(calls, platform === "win32" ? ["Protect", "Unprotect"] : [])
+  }
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(protectSessionText(input, { platform: "win32", runner, signal: controller.signal }), { name: "AbortError" })
+  await assert.rejects(unprotectSessionText(`dpapi:v1:${input}`, { platform: "win32", runner, signal: controller.signal }), { name: "AbortError" })
+  assert.deepEqual(calls, [])
 })
 
 test("版本常量与 package.json 一致（防发布漂移）", async () => {

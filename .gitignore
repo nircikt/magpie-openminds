@@ -1,3 +1,7 @@
 node_modules/
 *.log
 _live.mjs
+.claim-probe.mjs
+.crypto-probe.mjs
+# Local reverse-engineering working evidence; distilled protocol ships in docs/.
+research/

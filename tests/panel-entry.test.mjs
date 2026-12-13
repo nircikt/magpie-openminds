@@ -1,0 +1,304 @@
+// Entry-shell + view-hint tests: real JS VM runs of ui/claim.js and the embedded
+// service page script. Zero upstream network; the HTTP-level checks use port 0
+// with fake tools. The shell must never navigate before an explicit click, and
+// the ?view= hint must never select an account or POST.
+import { test, afterEach } from "node:test"
+import assert from "node:assert/strict"
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { request as httpRequest } from "node:http"
+import { fileURLToPath } from "node:url"
+import vm from "node:vm"
+import { startClaimPanel } from "../src/panel.mjs"
+
+const root = join(fileURLToPath(import.meta.url), "../..")
+const ENTRY_JS = readFileSync(join(root, "ui/claim.js"), "utf8")
+const ENTRY_HTML = readFileSync(join(root, "ui/claim.html"), "utf8")
+const ENTRY_CSS = readFileSync(join(root, "ui/claim.css"), "utf8")
+const flush = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)) }
+
+const live = []
+const dirs = []
+afterEach(async () => {
+  for (const p of live.splice(0)) await p.close()
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
+})
+
+// ---- entry shell sandbox: fake magpie bridge + DOM, real script under vm ----
+function entrySandbox({ providerId = "openminds", options = {}, bodyHeight = 40 } = {}) {
+  const els = new Map()
+  const el = id => {
+    if (!els.has(id)) els.set(id, { id, disabled: true, textContent: "", onclick: null })
+    return els.get(id)
+  }
+  const navigations = []
+  const sizes = []
+  const sandbox = {
+    document: { getElementById: el, body: { getBoundingClientRect: () => ({ height: bodyHeight }) } },
+    parent: { postMessage: m => sizes.push(m) },
+    location: { replace: u => navigations.push(u) },
+    magpie: { ready: Promise.resolve(), context: { provider: { id: providerId } }, options: { get: async () => options } },
+  }
+  vm.createContext(sandbox)
+  return { sandbox, el, navigations, sizes }
+}
+
+test("entry: both action buttons navigate only on click, to the correct view URLs", async () => {
+  for (const [id, expected] of [["entry-daily", "http://localhost:3498/?view=daily"], ["entry-redeem", "http://localhost:3498/?view=redeem"], ["open", "http://localhost:3498/"]]) {
+    const { sandbox, el, navigations, sizes } = entrySandbox()
+    vm.runInContext(ENTRY_JS, sandbox)
+    await flush()
+    assert.equal(navigations.length, 0, "no navigation before click")
+    assert.equal(el("entry-daily").disabled, false)
+    assert.equal(el("entry-redeem").disabled, false)
+    assert.equal(el("open").disabled, false)
+    el(id).onclick()
+    assert.deepEqual(navigations, [expected])
+    assert.equal(el("entry-daily").disabled, true, "all entries lock after one click")
+    assert.equal(el("entry-redeem").disabled, true)
+    assert.equal(el("open").disabled, true)
+    assert.ok(sizes.some(m => m.method === "size" && m.params.height === 560), "service height announced before navigation")
+    el(id === "entry-daily" ? "entry-redeem" : "entry-daily").onclick()
+    assert.equal(navigations.length, 1, "disabled second entry cannot navigate again")
+  }
+})
+
+test("entry: openminds-plugin context accepted; foreign context blocked with guidance", async () => {
+  const ok = entrySandbox({ providerId: "openminds-plugin" })
+  vm.runInContext(ENTRY_JS, ok.sandbox)
+  await flush()
+  assert.equal(ok.el("entry-daily").disabled, false)
+  ok.el("entry-redeem").onclick()
+  assert.deepEqual(ok.navigations, ["http://localhost:3498/?view=redeem"])
+  const bad = entrySandbox({ providerId: "some-other-provider" })
+  vm.runInContext(ENTRY_JS, bad.sandbox)
+  await flush()
+  assert.match(bad.el("status").textContent, /请在 OpenMinds 设置中打开领取入口/)
+  assert.equal(bad.el("entry-daily").disabled, true)
+  assert.equal(bad.el("entry-redeem").disabled, true)
+  assert.equal(bad.navigations.length, 0)
+})
+
+test("entry: ui===false keeps entries disabled with message, no navigation", async () => {
+  const { sandbox, el, navigations } = entrySandbox({ options: { ui: false } })
+  vm.runInContext(ENTRY_JS, sandbox)
+  await flush()
+  assert.match(el("status").textContent, /领取页面已在插件选项中关闭/)
+  assert.equal(el("entry-daily").disabled, true)
+  assert.equal(el("entry-redeem").disabled, true)
+  assert.equal(el("open").disabled, true)
+  assert.equal(el("entry-daily").onclick, null)
+  assert.equal(navigations.length, 0)
+})
+
+test("entry: uiPort validation — bad values block, custom port honored, defaults to 3498", async () => {
+  for (const bad of [0, -1, 65536, 1.5, "abc", "12x", {}]) {
+    const { sandbox, el, navigations } = entrySandbox({ options: { uiPort: bad } })
+    vm.runInContext(ENTRY_JS, sandbox)
+    await flush()
+    assert.match(el("status").textContent, /uiPort/, `bad port ${JSON.stringify(bad)} must surface the validation error`)
+    assert.equal(el("entry-daily").disabled, true)
+    assert.equal(navigations.length, 0)
+  }
+  for (const [raw, port] of [["3500", 3500], [3500, 3500], [undefined, 3498], [null, 3498], ["", 3498]]) {
+    const { sandbox, el, navigations } = entrySandbox({ options: { uiPort: raw } })
+    vm.runInContext(ENTRY_JS, sandbox)
+    await flush()
+    assert.equal(el("entry-daily").disabled, false)
+    el("entry-daily").onclick()
+    assert.deepEqual(navigations, [`http://localhost:${port}/?view=daily`])
+  }
+})
+
+test("entry: compact measured height posted on ready; metrics are 13px/27px", async () => {
+  const { sandbox, sizes } = entrySandbox({ bodyHeight: 41 })
+  vm.runInContext(ENTRY_JS, sandbox)
+  await flush()
+  const ready = sizes.filter(m => m.method === "size" && m.params.height !== 560)
+  assert.ok(ready.length > 0, "measured height reported without any click")
+  assert.ok(ready.every(m => m.params.height >= 34 && m.params.height <= 120), "entry height stays compact")
+  assert.ok(ready.some(m => m.params.height === 41), "height comes from the measured body rect")
+  assert.match(ENTRY_CSS, /font-size:13px/)
+  assert.match(ENTRY_CSS, /button\{height:27px/)
+})
+
+test("entry HTML/CSS contract: external script, bridge, both labels, no inline token", () => {
+  assert.ok(ENTRY_HTML.includes("_magpie/bridge.js"))
+  assert.ok(ENTRY_HTML.includes('src="claim.js"'))
+  assert.ok(ENTRY_HTML.includes('href="claim.css"'))
+  assert.ok(!ENTRY_HTML.includes("const TOKEN"))
+  assert.ok(ENTRY_HTML.includes('id="entry-daily"'))
+  assert.ok(ENTRY_HTML.includes('id="entry-redeem"'))
+  assert.ok(ENTRY_HTML.includes("每日补满"))
+  assert.ok(ENTRY_HTML.includes("兑换福利码"))
+  assert.ok(ENTRY_JS.includes("await magpie.ready"))
+  assert.ok(ENTRY_JS.includes("openminds-plugin"))
+  assert.ok(ENTRY_JS.includes("3498"))
+  assert.ok(ENTRY_JS.includes("http://localhost:"))
+  assert.ok(!ENTRY_JS.includes("http://127.0.0.1"))
+  assert.ok(ENTRY_JS.includes("location.replace"))
+  assert.ok(ENTRY_CSS.includes("#entry-daily"))
+  assert.ok(ENTRY_CSS.includes("#entry-redeem"))
+  assert.ok(ENTRY_CSS.includes(".section-head"))
+})
+
+// ---- service page sandbox: fake DOM with focus/classList/scrollIntoView ----
+function pageSandbox({ search = "", status } = {}) {
+  const els = new Map()
+  const focused = []
+  const scrolled = []
+  const classes = []
+  const el = id => {
+    if (!els.has(id)) els.set(id, {
+      id, value: "", textContent: "", disabled: false, hidden: false, dataset: {}, selectedOptions: [], children: [],
+      replaceChildren() { this.children = []; this.selectedOptions = [] },
+      append(c) { this.children.push(c) },
+      onclick: null, onchange: null, oninput: null,
+      focus() { focused.push(id) },
+      scrollIntoView() { scrolled.push(id) },
+      classList: { add: c => classes.push([id, c]) },
+    })
+    return els.get(id)
+  }
+  const calls = []
+  const ok = data => ({ ok: true, status: 200, json: async () => data })
+  const sandbox = {
+    document: { getElementById: el, createElement: () => ({ value: "", textContent: "", dataset: {} }), body: { getBoundingClientRect: () => ({ height: 320 }) } },
+    parent: { postMessage() {} },
+    location: { href: "http://localhost:3999/", search, reload() {} },
+    ResizeObserver: class { observe() {} },
+    URL,
+    fetch: async (url, init) => {
+      const u = String(url)
+      calls.push({ url: u, method: (init && init.method) || "GET", body: init && init.body })
+      const p = new URL(u).pathname
+      if (p === "/api/accounts") return ok({ accounts: [{ id: "acc1", label: "账号 acc1", session: true }] })
+      if (p === "/api/status") return ok(status || { success: true, enabled: true, claimed_today: false, available: 4, target_usd: 10, balance: 6, used_today: 2, rewards: { count: 0, usd: 0 } })
+      if (p === "/api/redeem") return ok({ success: true, outcome: "success", amount: 3 })
+      if (p === "/api/history") return ok({ success: true, items: [] })
+      return ok({})
+    },
+  }
+  vm.createContext(sandbox)
+  return { sandbox, el, calls, focused, scrolled, classes }
+}
+async function serviceScript() {
+  const dir = mkdtempSync(join(tmpdir(), "om-entry-")); dirs.push(dir)
+  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ openminds: { type: "api", key: "sk-test-aaa" } }))
+  const tools = {}
+  for (const n of ["claim_status", "claim_daily", "claim_rewards", "redeem_code", "redeem_history", "import_browser_session"]) tools[n] = { execute: async () => ({ success: true }) }
+  const panel = await startClaimPanel({ port: 0, tools, storeDir: dir, refreshHost: () => {} })
+  live.push(panel)
+  const body = await new Promise((resolvePromise, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port: panel.port, path: "/", headers: { host: "localhost:" + panel.port } }, res => {
+      const chunks = []
+      res.on("data", c => chunks.push(c))
+      res.on("end", () => resolvePromise(Buffer.concat(chunks).toString("utf8")))
+    })
+    req.on("error", reject)
+    req.end()
+  })
+  return body.match(/<script>([\s\S]*)<\/script>/)[1]
+}
+const select = async (el, flushFn) => {
+  const acc = el("account")
+  acc.value = "acc1"
+  acc.selectedOptions = [{ dataset: { session: "1" } }]
+  acc.onchange()
+  await flushFn()
+}
+
+test("service ?view=redeem: scrolls redeem section, focuses code only after account+session, never POSTs", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls, focused, scrolled, classes } = pageSandbox({ search: "?view=redeem" })
+  vm.runInContext(script, sandbox)
+  await flush()
+  assert.ok(scrolled.includes("redeem-head"), "redeem section scrolled into view on load")
+  assert.ok(!focused.includes("code"), "code not focused before an account is selected")
+  assert.ok(classes.some(([id, c]) => id === "redeem-head" && c === "active"))
+  assert.equal(calls.filter(c => c.method === "POST" && /claim_daily|claim_rewards|redeem/.test(c.url)).length, 0)
+  await select(el, flush)
+  assert.ok(focused.includes("code"), "code focused once the session is ready")
+  assert.equal(focused.filter(x => x === "code").length, 1, "focus happens once")
+  assert.equal(calls.filter(c => /claim_daily|claim_rewards|api\/redeem/.test(c.url)).length, 0, "view hint never writes")
+})
+
+test("service ?view=daily: scrolls daily section, focuses daily when enabled, no auto-claim", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls, focused, scrolled } = pageSandbox({ search: "?view=daily" })
+  vm.runInContext(script, sandbox)
+  await flush()
+  assert.ok(scrolled.includes("daily-head"))
+  assert.ok(!focused.includes("daily"), "daily not focused before status is loaded")
+  await select(el, flush)
+  assert.ok(focused.includes("daily"), "daily focused once claimable")
+  assert.equal(calls.filter(c => /claim_daily|claim_rewards|api\/redeem/.test(c.url)).length, 0)
+})
+
+test("service: daily button label reflects real claimed state, never a fake label", async () => {
+  const script = await serviceScript()
+  const claimed = pageSandbox({ search: "?view=daily", status: { success: true, enabled: true, claimed_today: true, available: 0, target_usd: 10, balance: 6, used_today: 2, rewards: { count: 0, usd: 0 } } })
+  vm.runInContext(script, claimed.sandbox)
+  await flush()
+  assert.notEqual(claimed.el("daily").textContent, "今日已补满", "no claimed label before real status arrives")
+  await select(claimed.el, flush)
+  assert.equal(claimed.el("daily").textContent, "今日已补满")
+  assert.equal(claimed.el("daily").disabled, true)
+  assert.ok(!claimed.focused.includes("daily"), "already-claimed daily is not focused")
+  const open = pageSandbox({ search: "?view=daily" })
+  vm.runInContext(script, open.sandbox)
+  await flush()
+  await select(open.el, flush)
+  assert.equal(open.el("daily").textContent, "领取今日额度")
+  assert.equal(open.el("daily").disabled, false)
+})
+
+test("service: unknown or absent view value is ignored; redeem still requires confirm", async () => {
+  const script = await serviceScript()
+  for (const search of ["", "?view=evil", "?view=redeemx", "?otherview=redeem"]) {
+    const { sandbox, el, focused, scrolled } = pageSandbox({ search })
+    vm.runInContext(script, sandbox)
+    await flush()
+    await select(el, flush)
+    assert.equal(focused.length, 0, `search ${JSON.stringify(search)} must not focus anything`)
+    assert.equal(scrolled.length, 0)
+  }
+  const { sandbox, el, calls } = pageSandbox({ search: "?view=redeem" })
+  vm.runInContext(script, sandbox)
+  await flush()
+  await select(el, flush)
+  el("code").value = "GIFT-1"
+  el("code").oninput()
+  el("redeem").onclick()
+  await flush()
+  const redeems = calls.filter(c => c.url.endsWith("/api/redeem"))
+  assert.equal(redeems.length, 1)
+  assert.deepEqual(JSON.parse(redeems[0].body), { account: "acc1", code: "GIFT-1", confirm: true })
+})
+
+test("HTTP: /?view=daily and /?view=redeem serve the same page with both section headers", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "om-entry-")); dirs.push(dir)
+  writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ openminds: { type: "api", key: "sk-test-aaa" } }))
+  const tools = {}
+  for (const n of ["claim_status", "claim_daily", "claim_rewards", "redeem_code", "redeem_history", "import_browser_session"]) tools[n] = { execute: async () => ({ success: true }) }
+  const panel = await startClaimPanel({ port: 0, tools, storeDir: dir, refreshHost: () => {} })
+  live.push(panel)
+  for (const path of ["/?view=daily", "/?view=redeem", "/"]) {
+    const res = await new Promise((resolvePromise, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port: panel.port, path, headers: { host: "localhost:" + panel.port } }, r => {
+        const chunks = []
+        r.on("data", c => chunks.push(c))
+        r.on("end", () => resolvePromise({ status: r.statusCode, body: Buffer.concat(chunks).toString("utf8") }))
+      })
+      req.on("error", reject)
+      req.end()
+    })
+    assert.equal(res.status, 200)
+    assert.ok(res.body.includes('id="daily-head"'))
+    assert.ok(res.body.includes('id="redeem-head"'))
+    assert.ok(res.body.includes("每日补满"))
+    assert.ok(res.body.includes("兑换福利码"))
+    assert.ok(res.body.includes("领取今日额度"))
+  }
+})

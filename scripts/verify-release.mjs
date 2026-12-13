@@ -36,6 +36,7 @@ function runtimeFingerprint(dir) {
     }
   }
   walk("src")
+  if (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).magpie?.panels?.length) walk("ui")
   const hash = createHash("sha256")
   for (const relative of files.sort()) {
     if (!lstatSync(join(dir, relative)).isFile()) throw new Error(`runtime file is not regular: ${relative}`)

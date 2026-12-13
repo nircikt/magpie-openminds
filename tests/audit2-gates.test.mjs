@@ -1,7 +1,7 @@
 // Gate regressions: invoke the real scripts in isolated temp trees.
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtemp, readdir, readFile, writeFile, mkdir, copyFile, rm } from "node:fs/promises"
+import { mkdtemp, readdir, readFile, writeFile, mkdir, copyFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -9,12 +9,16 @@ import { spawnSync } from "node:child_process"
 import { validateSVGIcon } from "../scripts/svg-check.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-// The fixture tree omits this file, so lower its copied gate floor by these 9 tests.
-const META_TEST_COUNT = 9
+// Count this file's top-level declarations (including the local/github loop), so adding
+// a gate regression cannot silently leave the copied baseline too high.
+const metaSource = await readFile(path.join(root, "tests/audit2-gates.test.mjs"), "utf8")
+const META_TEST_COUNT = (metaSource.match(/^test\(/gm) ?? []).length +
+  2 * (metaSource.match(/^for \(const mode of \["local", "github"\]\) test\(/gm) ?? []).length
 const gateSource = await readFile(path.join(root, "scripts/gate-tests.mjs"), "utf8")
 const baselineMatch = gateSource.match(/^const MIN_TESTS = (\d+)$/m)
 assert.ok(baselineMatch, "the real gate must declare its numeric baseline")
 const mainBaseline = Number(baselineMatch[1])
+assert.ok(mainBaseline > META_TEST_COUNT, "the main baseline must cover the omitted meta tests")
 const copiedBaseline = mainBaseline - META_TEST_COUNT
 const cleanEnv = () => {
   const env = { ...process.env }
@@ -24,18 +28,33 @@ const cleanEnv = () => {
 }
 async function withCopy(fn) {
   const dir = await mkdtemp(path.join(tmpdir(), "openminds-audit2-gates-"))
-  async function copy(from, to) {
-    await mkdir(to, { recursive: true })
-    for (const entry of await readdir(from, { withFileTypes: true })) {
-      if ([".git", "node_modules"].includes(entry.name) || entry.name === "audit2-gates.test.mjs") continue
-      const source = path.join(from, entry.name)
-      const target = path.join(to, entry.name)
-      if (entry.isDirectory()) await copy(source, target)
-      else if (entry.isFile()) await copyFile(source, target)
+  const releaseRoots = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")).files
+  assert.ok(Array.isArray(releaseRoots), "package.json files must be an explicit release allowlist")
+  async function copy(relative) {
+    const source = path.join(root, relative)
+    const target = path.join(dir, relative)
+    const info = await stat(source).catch((error) => error.code === "ENOENT" ? null : Promise.reject(error))
+    if (!info) return // optional package metadata may be absent in a development tree
+    if (info.isFile()) {
+      // The meta test cannot invoke itself recursively in its isolated fixture.
+      if (relative.replace(/\\/g, "/") === "tests/audit2-gates.test.mjs") return
+      await mkdir(path.dirname(target), { recursive: true })
+      await copyFile(source, target)
+    } else if (info.isDirectory()) {
+      await mkdir(target, { recursive: true })
+      for (const entry of await readdir(source, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name === ".git") continue
+        await copy(path.join(relative, entry.name))
+      }
     }
   }
   try {
-    await copy(root, dir)
+    // Never traverse research, probes, logs, or other non-release worktree data.
+    for (const entry of new Set(["package.json", ...releaseRoots])) {
+      assert.equal(typeof entry, "string", "release allowlist entries must be paths")
+      assert.ok(!path.isAbsolute(entry) && !entry.split(/[\\/]/).includes(".."), "release allowlist must stay inside the package")
+      await copy(entry)
+    }
     const copiedGate = path.join(dir, "scripts/gate-tests.mjs")
     const copiedSource = await readFile(copiedGate, "utf8")
     const adjustedSource = copiedSource.replace(
@@ -130,7 +149,10 @@ for (const mode of ["local", "github"]) test(`the real release verifier checks $
       : path.join(fixtureHome, ".config", "magpie", "plugins", "node_modules", pkg.name)
     await mkdir(path.join(installed, "src"), { recursive: true })
     for (const name of ["package.json", "index.mjs"]) await copyFile(path.join(dir, name), path.join(installed, name))
-    for (const entry of await readdir(path.join(dir, "src"))) await copyFile(path.join(dir, "src", entry), path.join(installed, "src", entry))
+    for (const folder of ["src", "ui"]) {
+      await mkdir(path.join(installed, folder), { recursive: true })
+      for (const entry of await readdir(path.join(dir, folder))) await copyFile(path.join(dir, folder, entry), path.join(installed, folder, entry))
+    }
     // Stub the command boundary only: no git/gh/magpie command is executed.
     // The actual unmodified verify-release script still performs all its checks.
     const tag = `v${pkg.version}`
@@ -178,5 +200,32 @@ test("the real test gate propagates a failing test process", async () => {
     const result = run(dir, "scripts/gate-tests.mjs")
     assert.notEqual(result.status, 0)
     assert.match(result.output, /fail = 1/)
+  })
+})
+
+test("meta fixtures copy only release roots and never copy research or probe data", async () => {
+  const sentinel = path.join(root, "research", "openminds-meta-private-sentinel.txt")
+  await mkdir(path.dirname(sentinel), { recursive: true })
+  await writeFile(sentinel, "fixture-private-data-must-not-be-copied")
+  try {
+    await withCopy(async (dir) => {
+      assert.deepEqual((await readdir(dir)).sort(), [".github", "CHANGELOG.md", "LICENSE", "README.md", "docs", "index.mjs", "package.json", "scripts", "src", "tests", "ui"].sort())
+      await assert.rejects(stat(path.join(dir, "research")), { code: "ENOENT" })
+      await assert.rejects(stat(path.join(dir, ".claim-probe.mjs")), { code: "ENOENT" })
+      await assert.rejects(stat(path.join(dir, "tests", "audit2-gates.test.mjs")), { code: "ENOENT" })
+    })
+  } finally {
+    await rm(sentinel, { force: true })
+  }
+})
+
+test("the real test gate rejects skipped coverage even when every executed test passes", async () => {
+  await withCopy(async (dir) => {
+    await writeFile(path.join(dir, "tests/audit-skipped.test.mjs"),
+      'import test from "node:test"\ntest("intentional skipped coverage", { skip: true }, () => {})\n')
+    const result = run(dir, "scripts/gate-tests.mjs")
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, /未执行测试：skipped=1/)
+    assert.match(result.output, /ℹ fail 0/)
   })
 })

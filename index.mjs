@@ -23,10 +23,17 @@ import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
 import { readUsage, mapUsage } from "./src/usage.mjs"
 import { errorResponse, parseJsonSafe, numOption } from "./src/errors.mjs"
+import { configDirOf, loadSession } from "./src/session.mjs"
+import { createHostAccount, mapConsoleWindows } from "./src/host-account.mjs"
+import { createConsoleClient } from "./src/console-api.mjs"
+import { createConsoleTools } from "./src/console-tools.mjs"
+import { startClaimPanel } from "./src/panel.mjs"
 
 const pkg = createRequire(import.meta.url)("./package.json")
 const VERSION = pkg.version
 const USER_AGENT = `magpie-openminds/${VERSION}`
+
+const isCancellation = error => error?.name === "AbortError" || error?.code === "ABORT_ERR" || error?.code === "cancelled"
 
 function keyOf(auth) {
   if (!auth || typeof auth !== "object") return ""
@@ -50,6 +57,34 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
     userAgent: USER_AGENT,
     log,
   })
+
+  const directory = configDirOf(input, options)
+  const resolveAccount = createHostAccount({ input, directory, getAuth: options?.getAuth })
+  const consoleClient = createConsoleClient({ fetchImpl, storeDir: directory, timeoutMs: numOption(options?.consoleTimeoutMs, 20_000) || 20_000 })
+  const tools = createConsoleTools({ client: consoleClient, input, options: { ...options, storeDir: directory, resolveAccount } })
+  // The console client's persisted, day-scoped journal owns write deduplication.
+  // An extra promise cache here would pin ambiguous results across days and share caller cancellation.
+  const claimToday = async (account, signal) => {
+    signal?.throwIfAborted()
+    const result = await consoleClient.claimDaily({ account, signal })
+    signal?.throwIfAborted()
+    return result
+  }
+  const hostClaimOutcome = result => {
+    if (result.outcome === "claimed") {
+      const credit = result.credit?.amountUsd
+      return { outcome: "claimed", ...(typeof credit === "number" && Number.isFinite(credit) && credit >= 0 ? { credit } : {}), message: result.message }
+    }
+    if (["done", "nothing"].includes(result.outcome)) return { outcome: "done", message: result.message || "今日额度已补满，无需重复领取" }
+    if (result.outcome === "disabled") return { outcome: "inactive", message: result.message || "每日领取已暂停" }
+    return { outcome: "failed", message: result.message || "领取结果待核实，请查看兑换记录" }
+  }
+  let panel
+  let panelError = ""
+  if (input?.magpie && options?.ui !== false) {
+    try { panel = await startClaimPanel({ port: options?.uiPort ?? 3498, client: consoleClient, tools, storeDir: directory, version: VERSION }) }
+    catch (error) { panelError = "领取与兑换面板暂不可用，可继续使用同包工具" }
+  }
 
   const makeRelay = (getAuth) =>
     createRelay({
@@ -128,24 +163,62 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       },
 
       async usage(getAuth, _provider, opts = {}) {
+        opts?.signal?.throwIfAborted()
         let auth = null
         if (typeof getAuth === "function") {
           try {
             // await 同时覆盖同步返回、同步抛错、Promise reject；.catch() 对同步 getter 会 TypeError。
             auth = await getAuth()
           } catch (err) {
+            if (opts?.signal?.aborted || isCancellation(err)) throw err
             return { windows: [], signIn: "kept", error: `读取凭据失败：${err?.message ?? err}` }
           }
         }
         const key = keyOf(auth)
         if (!key) return { windows: [] }
-        return readUsage({
-          fetchImpl,
-          key,
-          userAgent: USER_AGENT,
-          signal: opts?.signal,
-          force: opts?.asked === true || opts?.printOnly === true,
-        })
+        const billing = await readUsage({ fetchImpl, key, userAgent: USER_AGENT, signal: opts?.signal, force: opts?.asked === true || opts?.printOnly === true })
+        opts?.signal?.throwIfAborted()
+        if (billing.signIn === "expired" || billing.windows?.length) return billing
+        try {
+          const account = await resolveAccount(undefined, { getAuth, signal: opts?.signal })
+          const session = await loadSession(directory, account, { signal: opts?.signal })
+          if (!session) return { ...billing, windows: [], signIn: "kept", error: billing.error || "请导入官网会话以显示每日额度" }
+          const result = await consoleClient.status({ account, signal: opts?.signal, force: opts?.asked === true || opts?.printOnly === true })
+          const mapped = mapConsoleWindows(result.status, { actions: input?.magpie?.cardActions === true, sessionReady: true, claimedToday: result.status?.claimed_today === true || result.status?.claimed_today === 1 })
+          return mapped
+        } catch (error) {
+          if (opts?.signal?.aborted || isCancellation(error)) throw error
+          return { ...billing, windows: [], signIn: "kept", error: billing.error || "官网额度暂不可用，聊天密钥不受影响" }
+        }
+      },
+
+      async checkin(getAuth, _provider, opts = {}) {
+        try {
+          const account = await resolveAccount(undefined, { getAuth, signal: opts?.signal })
+          const session = await loadSession(directory, account, { signal: opts?.signal })
+          if (!session) return { outcome: "ineligible", message: "请先导入官网会话；聊天密钥不变" }
+          return hostClaimOutcome(await claimToday(account, opts?.signal))
+        } catch (error) {
+          if (opts?.signal?.aborted || isCancellation(error)) throw error
+          return { outcome: "failed", message: error?.requiresImport ? "官网会话已过期，请重新导入；聊天密钥不变" : "每日领取暂不可用，请稍后查看状态" }
+        }
+      },
+      async action(getAuth, _provider, opts = {}) {
+        try {
+          const account = await resolveAccount(undefined, { getAuth, signal: opts?.signal })
+          if (opts.id === "daily_claim") return { message: hostClaimOutcome(await claimToday(account, opts.signal)).message }
+          if (opts.id === "claim_rewards") return { message: (await consoleClient.claimRewards({ account, signal: opts.signal })).message }
+          if (opts.id === "redeem_code") return { url: "https://openminds.one/redeem", message: "在官网兑换页输入福利码；也可在插件设置面板兑换" }
+          if (opts.id === "claim_status") {
+            const result = await consoleClient.status({ account, signal: opts.signal, force: true })
+            const usd = value => typeof value === "number" && Number.isFinite(value) && value >= 0 ? `$${value}` : "待同步"
+            return { message: `今日额度 ${usd(result.status?.target_usd)}，已用 ${usd(result.status?.used_today)}，永久额度 ${usd(result.status?.bonus_left)}` }
+          }
+          throw Object.assign(new Error("unknown_action"), { status: 400 })
+        } catch (error) {
+          if (opts.signal?.aborted || isCancellation(error)) throw error
+          return { message: "操作未完成，请在官网会话导入后查看额度或兑换记录" }
+        }
       },
 
       // 没有 refresh 端点：静态 sk- 密钥不声明续期（伪造续期只会写坏账号）
@@ -163,7 +236,15 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       },
     },
 
+    tool: tools,
+
     _internal: {
+      consoleClient,
+      resolveAccount,
+      mapConsoleWindows,
+      hostClaimOutcome,
+      panel: panel ?? null,
+      panelError,
       PROVIDER,
       BASE,
       VERSION,

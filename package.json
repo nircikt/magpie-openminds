@@ -1,7 +1,7 @@
 {
   "name": "magpie-openminds",
-  "version": "0.1.5",
-  "description": "把 OpenMinds 公益站（openminds.one）的 Claude / GPT 模型接入 Magpie：API Key 登录、Anthropic Messages 与 Responses 双协议反代、强制流式、工具调用、额度卡片。",
+  "version": "0.2.0",
+  "description": "把 OpenMinds 公益站接入 Magpie：双协议反代、每日补满、升级与 Astra 余额、邀请奖励、福利码兑换及官网会话管理。",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -9,6 +9,7 @@
     "node": ">=20"
   },
   "license": "MIT",
+  "files": ["index.mjs", "src", "ui", "tests", "scripts", "docs", "README.md", "CHANGELOG.md", "LICENSE", ".github"],
   "keywords": [
     "magpie",
     "magpie-plugin",
@@ -30,6 +31,11 @@
   "magpie": {
     "name": "OpenMinds",
     "maxConcurrency": 1,
+    "panels": [{ "slot": "provider", "file": "./ui/claim.html", "title": "每日领取与兑换" }],
+    "summary": {
+      "zh": "OpenMinds 模型接入，支持每日补满、升级/Astra/邀请奖励查询、福利码兑换及官网会话管理。",
+      "en": "OpenMinds models with daily refill, upgrade/Astra/invitation status, benefit-code redemption and website session management."
+    },
     "providers": {
       "openminds": {
         "id": "openminds",
@@ -37,11 +43,7 @@
         "website": "https://openminds.one"
       }
     },
-    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwYjEyMjAiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSIxMyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjNGRhM2ZmIiBzdHJva2Utd2lkdGg9IjQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSI0LjUiIGZpbGw9IiM3ZWUwZmYiLz48cGF0aCBkPSJNMzIgNnY5TTMyIDQ5djlNNiAzMmg5TTQ5IDMyaDkiIHN0cm9rZT0iIzRkYTNmZiIgc3Ryb2tlLXdpZHRoPSI0IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4=",
-    "summary": {
-      "zh": "把 OpenMinds 公益站（openminds.one）的 Claude / GPT 模型接入 Magpie。粘一个站内 sk- 密钥即可：插件自动把请求改写成站点唯一接受的流式调用（Anthropic Messages 或 Responses），再把 SSE 还原成非流式响应；模型目录与额度（USD 余额 / 5h·1d·7d 限额）都从站内接口实时读取。",
-      "en": "Use OpenMinds (openminds.one) models in Magpie. Paste an sk- key from the site: the plugin rewrites every call into the streaming form the site requires (Anthropic Messages or Responses) and reassembles SSE for non-streaming callers, with a live model catalog and quota card (USD balance / 5h·1d·7d limits)."
-    }
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMwYjEyMjAiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSIxMyIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjNGRhM2ZmIiBzdHJva2Utd2lkdGg9IjQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSI0LjUiIGZpbGw9IiM3ZWUwZmYiLz48cGF0aCBkPSJNMzIgNnY5TTMyIDQ5djlNNiAzMmg5TTQ5IDMyaDkiIHN0cm9rZT0iIzRkYTNmZiIgc3Ryb2tlLXdpZHRoPSI0IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4="
   },
   "scripts": {
     "test": "node scripts/gate-tests.mjs",

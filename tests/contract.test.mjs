@@ -103,27 +103,39 @@ test("usage：没 key 直接空窗口；带 key 走 /v1/usage", async () => {
   assert.equal(out.windows[0].amount, 1)
 })
 
-test("全仓源码无本机路径/真密钥泄漏/U+FFFD（含检查器自身）", async () => {
+test("发行源码无本机路径/真密钥泄漏/U+FFFD（含检查器自身，不含研究数据）", async () => {
   const fs = await import("node:fs/promises")
   const path = await import("node:path")
   const { fileURLToPath } = await import("node:url")
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-  const parts = []
-  async function walk(dir) {
-    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
-      if (e.name === "node_modules" || e.name === ".git") continue
-      const p = path.join(dir, e.name)
-      if (e.isDirectory()) await walk(p)
-      else if (/\.(m?js|json|md|yml)$/.test(e.name)) parts.push(await fs.readFile(p, "utf8"))
+  const pkg = JSON.parse(await fs.readFile(path.join(root, "package.json"), "utf8"))
+  assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, "package.json files must be an explicit release allowlist")
+  const findings = []
+  async function scan(relative) {
+    const absolute = path.join(root, relative)
+    const info = await fs.stat(absolute).catch((error) => error.code === "ENOENT" ? null : Promise.reject(error))
+    if (!info) return // optional npm metadata (e.g. LICENSE) need not exist in a development tree
+    if (info.isDirectory()) {
+      for (const e of await fs.readdir(absolute, { withFileTypes: true })) {
+        if (e.name === "node_modules" || e.name === ".git") continue
+        await scan(path.join(relative, e.name))
+      }
+      return
     }
+    if (!info.isFile() || !/\.(m?js|json|md|ya?ml|html|css)$/.test(relative)) return
+    const text = await fs.readFile(absolute, "utf8")
+    const labels = []
+    if (absWindows.test(text)) labels.push("本机绝对路径")
+    if (skLike.test(text)) labels.push("疑似凭据")
+    if (text.includes("\uFFFD")) labels.push("U+FFFD")
+    if (labels.length) findings.push(`${relative.replace(/\\/g, "/")}: ${labels.join("、")}`)
   }
-  await walk(root)
-  const src = parts.join("\n")
-  // 路径/密钥的正则源码要拼接构造：直接写死会让检查器自匹配，
-  // 早前版本靠「豁免 scripts/check.mjs 与自身」绕开，等于把最该扫的两个文件放了出去。
-  const absWindows = new RegExp("[CDE]:" + "\\\\")
-  const skLike = new RegExp("sk" + "-[A-Za-z0-9]{20,}")
-  assert.doesNotMatch(src, absWindows)
-  assert.doesNotMatch(src, skLike)
-  assert.doesNotMatch(src, /\uFFFD/)
+  // Construct scanners without embedding matching literals in the scanner source itself.
+  // Match workspace/user paths, not an OS fallback such as %SystemRoot%\\System32.
+  const absWindows = new RegExp("[CDE]:" + "\\\\" + "(?:Users|DSH)" + "\\\\")
+  const skLike = new RegExp("sk" + "-[A-Za-z0-9_-]{20,}")
+  for (const entry of pkg.files) await scan(entry)
+  await scan("package.json")
+  // Never include source bodies or research/probe contents in assertion diagnostics.
+  assert.deepEqual(findings, [], `release source findings: ${findings.join("; ")}`)
 })

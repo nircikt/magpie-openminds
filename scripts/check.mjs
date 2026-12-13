@@ -50,6 +50,11 @@ ok(plugin.provider.id === "openminds", "provider.id = openminds")
 ok(plugin.auth.maxConcurrency === pkg.magpie?.maxConcurrency, `auth.maxConcurrency 与 manifest 一致（${pkg.magpie?.maxConcurrency}）`)
 ok(typeof plugin.auth.usage === "function", "usage 存在")
 ok(plugin._internal?.PROVIDER === "openminds", "_internal.PROVIDER")
+ok(typeof plugin.auth.checkin === "function" && typeof plugin.auth.action === "function", "签到与卡片动作已装配")
+const toolNames = ["claim_status", "claim_daily", "claim_rewards", "redeem_code", "redeem_history", "import_browser_session", "import_session"]
+ok(toolNames.every(name => typeof plugin.tool?.[name]?.execute === "function" && plugin.tool[name].args?.type === "object" && plugin.tool[name].args.additionalProperties === false), "七个同包工具与严格 schema 齐全")
+ok(pkg.magpie?.panels?.some(panel => panel.slot === "provider" && panel.file === "./ui/claim.html") && existsSync(path.join(root, "ui/claim.html")), "provider 领取兑换入口随包存在")
+ok(["src", "ui", "tests", "scripts"].every(dir => pkg.files?.includes(dir)), "发行包保留运行时代码、UI 与验收门禁")
 
 console.log("== 回归锁存在性 ==")
 // 门禁元测试（audit2-gates）的副本会排除自身，故它不进 gate 的 REQUIRED；
@@ -75,23 +80,30 @@ ok(Object.values(staticModels).every((m) => typeof m.tool_call === "boolean" && 
 
 console.log("== 源码编码 / 凭据 ==")
 const { readdir } = await import("node:fs/promises")
+const releaseRoots = pkg.files
+ok(Array.isArray(releaseRoots) && releaseRoots.length > 0, "发行包使用显式 files allowlist")
 async function walk(dir) {
   const out = []
   for (const e of await readdir(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name)
     if (e.isDirectory()) out.push(...await walk(p))
-    else if (/\.(mjs|js|json|md|yml|yaml)$/.test(e.name)) out.push(path.relative(root, p).replace(/\\/g, "/"))
+    else if (/\.(mjs|js|json|md|yml|yaml|html|css)$/.test(e.name)) out.push(path.relative(root, p).replace(/\\/g, "/"))
   }
   return out
 }
-const files = [
-  ...await walk(path.join(root, "src")),
-  ...await walk(path.join(root, "tests")),
-  ...await walk(path.join(root, "scripts")),
-  "index.mjs", "package.json", "README.md", "CHANGELOG.md",
-  ...(await readdir(path.join(root, ".github/workflows"), { withFileTypes: true }).catch(() => []))
-    .filter((e) => e.isFile()).map((e) => `.github/workflows/${e.name}`),
-]
+const releaseFiles = ["package.json"]
+const scannedDirs = new Set()
+for (const entry of releaseRoots ?? []) {
+  if (typeof entry !== "string" || path.isAbsolute(entry) || entry.split(/[\\/]/).includes("..")) continue
+  const info = await import("node:fs").then(({ statSync }) => statSync(path.join(root, entry), { throwIfNoEntry: false }))
+  if (!info) continue
+  if (info.isFile()) releaseFiles.push(entry.replace(/\\/g, "/"))
+  else if (info.isDirectory() && !scannedDirs.has(entry)) {
+    scannedDirs.add(entry)
+    releaseFiles.push(...await walk(path.join(root, entry)))
+  }
+}
+const files = [...new Set(releaseFiles)]
 // 正则源代码自身含本机路径/密钥前缀，必须用拼接构造，否则扫描器会自匹配
 // —— 早前版本直接把这些文件排除在扫描外，导致把它们贴满密钥也全绿（BUG #498 同型）。
 const SELF_PATH_RE = new RegExp("[CDE]:" + "\\\\" + "Users" + "\\\\")
@@ -103,22 +115,22 @@ const SECRET_RES = [
   new RegExp("AKIA" + "[0-9A-Z]{16}"),
   new RegExp("Bearer" + "\\s+[A-Za-z0-9._-]{24,}"),
 ]
-let clean = true
-let cleanSecret = true
+const dirtyFiles = []
+const secretFiles = []
 for (const f of files) {
   const text = readFileSync(path.join(root, f), "utf8")
-  if (text.includes("\uFFFD") || SELF_PATH_RE.test(text) || LOCAL_DRIVE_RE.test(text)) {
-    console.error(`    污点在 ${f}`)
-    clean = false
-  }
-  if (SECRET_RES.some((re) => re.test(text))) {
-    console.error(`    疑似凭据在 ${f}`)
-    cleanSecret = false
-  }
+  const problems = []
+  if (text.includes("\uFFFD")) problems.push("U+FFFD")
+  if (SELF_PATH_RE.test(text) || LOCAL_DRIVE_RE.test(text)) problems.push("本机绝对路径")
+  if (problems.length) dirtyFiles.push(`${f}: ${problems.join("、")}`)
+  if (SECRET_RES.some((re) => re.test(text))) secretFiles.push(f)
 }
-// 扫描面比「JS 文件」宽：src/tests/scripts + 入口 + package.json + README + workflows（含 md/yml/json）
-ok(clean, `全部 ${files.length} 个文件（js/mjs/json/md/yml）无 U+FFFD / 本机绝对路径`)
-ok(cleanSecret, `全部 ${files.length} 个文件无 sk-/ghp_/xox/AKIA/Bearer 形式的凭据（含本脚本自身）`)
+// Report paths and categories only; never echo private source text into CI logs.
+if (dirtyFiles.length) console.error(`    污点文件：${dirtyFiles.join("; ")}`)
+if (secretFiles.length) console.error(`    疑似凭据文件：${secretFiles.join("; ")}`)
+// Explicit release roots only: research/probes are not package source and must not affect this gate.
+ok(dirtyFiles.length === 0, `发行源码 ${files.length} 个文件无 U+FFFD / 本机绝对路径`)
+ok(secretFiles.length === 0, `发行源码 ${files.length} 个文件无 sk-/ghp_/xox/AKIA/Bearer 形式的凭据（含本脚本自身）`)
 
 console.log(failed === 0 ? "\nALL CHECKS PASSED" : `\n${failed} CHECK(S) FAILED`)
 process.exit(failed === 0 ? 0 : 1)
