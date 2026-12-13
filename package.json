@@ -1,6 +1,6 @@
 {
   "name": "magpie-openminds",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "把 OpenMinds 公益站接入 Magpie：双协议反代、每日补满、升级与 Astra 余额、邀请奖励、福利码兑换及官网会话管理。",
   "type": "module",
   "main": "./index.mjs",

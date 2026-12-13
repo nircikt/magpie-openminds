@@ -144,7 +144,7 @@ test("entry HTML/CSS contract: external script, bridge, both labels, no inline t
 })
 
 // ---- service page sandbox: fake DOM with focus/classList/scrollIntoView ----
-function pageSandbox({ search = "", status } = {}) {
+function pageSandbox({ search = "", status, statusError } = {}) {
   const els = new Map()
   const focused = []
   const scrolled = []
@@ -174,7 +174,10 @@ function pageSandbox({ search = "", status } = {}) {
       calls.push({ url: u, method: (init && init.method) || "GET", body: init && init.body })
       const p = new URL(u).pathname
       if (p === "/api/accounts") return ok({ accounts: [{ id: "acc1", label: "账号 acc1", session: true }] })
-      if (p === "/api/status") return ok(status || { success: true, enabled: true, claimed_today: false, available: 4, target_usd: 10, balance: 6, used_today: 2, rewards: { count: 0, usd: 0 } })
+      if (p === "/api/status") {
+        if (statusError) return { ok: false, status: 403, json: async () => statusError }
+        return ok(status || { success: true, enabled: true, claimed_today: false, available: 4, target_usd: 10, balance: 6, used_today: 2, rewards: { count: 0, usd: 0 } })
+      }
       if (p === "/api/redeem") return ok({ success: true, outcome: "success", amount: 3 })
       if (p === "/api/history") return ok({ success: true, items: [] })
       return ok({})
@@ -300,5 +303,20 @@ test("HTTP: /?view=daily and /?view=redeem serve the same page with both section
     assert.ok(res.body.includes("每日补满"))
     assert.ok(res.body.includes("兑换福利码"))
     assert.ok(res.body.includes("领取今日额度"))
+  }
+})
+
+test("service: gate 403 keeps the reload hint; a tool 403 shows the vendor message instead", async () => {
+  const script = await serviceScript()
+  const cases = [
+    [{ message: "页面已过期，请重新打开 OpenMinds 面板" }, "页面已更新，请点击「重新载入」后重新选择账号。"],
+    [{ message: "无权访问该资源（分组或白名单限制）", code: "permission_error" }, "无权访问该资源（分组或白名单限制）"],
+  ]
+  for (const [statusError, expected] of cases) {
+    const { sandbox, el } = pageSandbox({ statusError })
+    vm.runInContext(script, sandbox)
+    await flush()
+    await select(el, flush)
+    assert.equal(el("status").textContent, expected)
   }
 })

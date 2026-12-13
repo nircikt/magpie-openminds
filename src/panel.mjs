@@ -5,7 +5,7 @@
 // codes or emails reach the page. The host bridge shell is ui/claim.html
 // (+claim.js); the full service page is embedded below and shares ui/claim.css.
 import { createServer } from "node:http"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto"
 import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
@@ -23,6 +23,36 @@ export function uiPortOf(value, fallback = 3498) {
   const n = typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value)) ? Number(value) : NaN
   if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error("OpenMinds uiPort 必须是 1–65535 整数")
   return n
+}
+
+// The UI gate token is a local CSRF secret, not a website credential: the page
+// route already hands it to any loopback reader. Persisting it in the store dir
+// keeps already-open panels valid when the plugin host reloads and a new process
+// takes the port (host churn otherwise 403s every open page). First writer wins
+// via wx; a corrupt file is replaced once; an unwritable store degrades to the
+// old per-process token instead of failing the panel.
+const TOKEN_FILE = "openminds-panel-token.json"
+function persistentToken(directory) {
+  const file = join(directory, TOKEN_FILE)
+  const read = () => {
+    try {
+      const v = JSON.parse(readFileSync(file, "utf8")).token
+      return typeof v === "string" && /^[0-9a-f]{64}$/.test(v) ? v : null
+    } catch { return null }
+  }
+  const existing = read()
+  if (existing) return existing
+  const candidate = randomBytes(32).toString("hex")
+  try {
+    writeFileSync(file, JSON.stringify({ token: candidate }), { mode: 0o600, flag: "wx" })
+    return candidate
+  } catch (error) {
+    if (error.code !== "EEXIST") return candidate
+    const raced = read()
+    if (raced) return raced
+    try { writeFileSync(file, JSON.stringify({ token: candidate }), { mode: 0o600 }) } catch { /* keep in-memory */ }
+    return candidate
+  }
 }
 
 const plain = v => v !== null && typeof v === "object" && !Array.isArray(v)
@@ -239,7 +269,7 @@ if(target&&!target.disabled&&typeof target.focus==='function'){viewFocused=true;
 const resize=function(){parent.postMessage({magpie:1,method:'size',params:{height:Math.min(560,Math.max(180,Math.ceil(document.body.getBoundingClientRect().height)))}},'*')};
 new ResizeObserver(resize).observe(document.body);resize();
 const money=function(v){return typeof v==='number'&&Number.isFinite(v)?'$'+v.toFixed(2):'—'};
-const errorMessage=function(e){return e.status===403?'页面已更新，请点击「重新载入」后重新选择账号。':(e.message||'请求失败')};
+const errorMessage=function(e){return e.status===403&&!e.code?'页面已更新，请点击「重新载入」后重新选择账号。':(e.message||'请求失败')};
 function controls(){
 const a=$('account').value,s=current;
 const canDaily=!!(a&&ready&&sessionOK&&!busy&&s&&s.enabled===true&&s.claimed_today!==true&&typeof s.available==='number'&&s.available>=0.01);
@@ -260,7 +290,7 @@ applyView();
 async function api(path,body){
 const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-openminds-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
 let out;try{out=await r.json()}catch(e){if(r.ok)throw e}
-if(!r.ok)throw Object.assign(new Error(out&&out.message||'请求失败'),{status:r.status});
+if(!r.ok)throw Object.assign(new Error(out&&out.message||'请求失败'),{status:r.status,code:out&&out.code});
 return out;
 }
 function renderStatus(s){
@@ -400,7 +430,7 @@ export async function startClaimPanel({ port = 3498, client, tools, storeDir, re
   }
   const directory = resolve(String(storeDir || "."))
   const storeIdentity = createHash("sha256").update(directory.toLowerCase()).digest("hex")
-  const token = randomBytes(32).toString("hex")
+  const token = persistentToken(directory)
   const pending = new Set()
   const active = new Set()
   const waitingBody = new Set()

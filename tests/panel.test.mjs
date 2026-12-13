@@ -710,14 +710,18 @@ test("no UI journal: panel never writes claim files into storeDir", async () => 
   const { panel, token } = await start(dir)
   await post(panel.port, token, "api/redeem", { account: OID, code: "GIFT-1", confirm: true })
   await post(panel.port, token, "api/claim_daily", { account: OID })
-  assert.deepEqual(readdirSync(dir).sort(), ["plugin-auth.json"])
+  // the persisted UI gate token is the only panel artifact; journals stay in the business layer
+  assert.deepEqual(readdirSync(dir).sort(), ["openminds-panel-token.json", "plugin-auth.json"])
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(dir, "openminds-panel-token.json"), "utf8"))), ["token"])
 })
 
-test("per-instance tokens differ across panels", async () => {
+test("one store shares one gate token; different stores never share it", async () => {
   const dir = tempDir(); writeStore(dir)
   const a = await start(dir)
   const b = await start(dir)
-  assert.notEqual(a.token, b.token)
+  assert.equal(a.token, b.token)
+  const other = await start(tempDir())
+  assert.notEqual(other.token, a.token)
 })
 
 test("account resolution: unknown or missing opaque id is rejected", async () => {
@@ -732,14 +736,14 @@ test("account resolution: unknown or missing opaque id is rejected", async () =>
 
 test("readStore seam: async store injection and failure -> 503", async () => {
   const { tools } = fakeTools()
-  const panel = await startClaimPanel({ port: 0, tools, readStore: async () => STORE, refreshHost: () => {} })
+  const panel = await startClaimPanel({ port: 0, tools, storeDir: tempDir(), readStore: async () => STORE, refreshHost: () => {} })
   live.push(panel)
   const pageRes = await raw(panel.port, { path: "/" })
   const token = pageRes.body.match(/const TOKEN="([0-9a-f]{64})"/)[1]
   const r = await get(panel.port, token, "api/accounts")
   assert.equal(r.status, 200)
   assert.equal(JSON.parse(r.body).accounts.length, 2)
-  const bad = await startClaimPanel({ port: 0, tools, readStore: () => { throw new Error("disk gone") }, refreshHost: () => {} })
+  const bad = await startClaimPanel({ port: 0, tools, storeDir: tempDir(), readStore: () => { throw new Error("disk gone") }, refreshHost: () => {} })
   live.push(bad)
   const p2 = await raw(bad.port, { path: "/" })
   const t2 = p2.body.match(/const TOKEN="([0-9a-f]{64})"/)[1]
@@ -820,4 +824,29 @@ test("integration: real client/tools through panel — status, daily, redeem, du
   assert.equal(h.page_size, 20)
   assert.equal(h.items.length, 1)
   assert.ok(!JSON.stringify(h).includes("GIFT-XYZ-123"))
+})
+
+test("panel: UI gate token persists across owner restarts and concurrent instances in one store", async () => {
+  const dir = tempDir(); writeStore(dir)
+  const a = await start(dir)
+  const b = await start(dir)
+  assert.equal(b.token, a.token, "concurrent instance shares the persisted gate token")
+  await a.panel.close()
+  const c = await start(dir)
+  assert.equal(c.token, a.token, "a new owner after close keeps already-open pages valid")
+  const file = JSON.parse(readFileSync(join(dir, "openminds-panel-token.json"), "utf8"))
+  assert.deepEqual(Object.keys(file), ["token"], "token file carries no other data")
+  assert.equal(file.token, a.token)
+  // a foreign store must not inherit the token
+  const other = await start(tempDir())
+  assert.notEqual(other.token, a.token)
+})
+
+test("panel: corrupt token file replaced once; unwritable store degrades to per-process token", async () => {
+  const dir = tempDir(); writeStore(dir)
+  writeFileSync(join(dir, "openminds-panel-token.json"), "{corrupt")
+  const a = await start(dir)
+  assert.equal(JSON.parse(readFileSync(join(dir, "openminds-panel-token.json"), "utf8")).token, a.token)
+  const b = await start(dir)
+  assert.equal(b.token, a.token, "repaired file is shared afterwards")
 })
