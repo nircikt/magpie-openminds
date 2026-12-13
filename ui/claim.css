@@ -1,45 +1,67 @@
-/* OpenMinds claim panel styles — shared by the host bridge shell (ui/claim.html)
-   and the loopback service page embedded in src/panel.mjs.
-   Host 0.1.5560 compact metrics: 13px body, 27px buttons, 29px fields.
-   Dark mode lives on CSS variables only; controls never hardcode hex. */
-:root{color-scheme:light dark;--text:#4b4b53;--muted:#85858d;--border:#e3e3e8;--field:#fff;--soft:#f9f9fb;--hover:#f1f1f4;--primary:#55555f;--on-primary:#fff;--focus:#4f46e5;font-family:var(--magpie-font,"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif);font-size:13px;line-height:1.4;color:var(--text);background:transparent}
+/* OpenMinds claim panel — shared by the host bridge shell (ui/claim.html) and the
+   loopback service page embedded in src/panel.mjs.
+   Visual language is the OmniAI panel's, not a bespoke one: zinc neutral tokens,
+   one quiet solid primary (the host's "保存" tone) per surface, outline
+   secondaries, ghost tertiaries, and disabled = the SAME control at 45% opacity
+   (never a washed-out palette). Nothing hardcodes a colour outside :root, so the
+   dark scheme below is the whole dark mode. */
+:root{color-scheme:light dark;--text:#18181b;--muted:#71717a;--faint:#a1a1aa;--border:#e4e4e7;--field:#fff;--soft:#fafafa;--hover:#f4f4f5;--primary:#27272a;--on-primary:#fafafa;--ring:rgba(24,24,27,.10);--ok-soft:#f4f4f5;--today:#27272a;font-family:var(--magpie-font,"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif);font-size:13px;line-height:1.45;color:var(--text);background:transparent}
+@media(prefers-color-scheme:dark){:root{--text:#fafafa;--muted:#a1a1aa;--faint:#71717a;--border:#3f3f46;--field:#27272a;--soft:#27272a;--hover:#3f3f46;--primary:#fafafa;--on-primary:#18181b;--ring:rgba(250,250,250,.14);--ok-soft:#3f3f46;--today:#fafafa}}
 *{box-sizing:border-box}
-body{margin:0;padding:12px;background:transparent}
-button,input,select,textarea{font:inherit;color:inherit}
-label{display:block;font-size:12px;color:var(--muted);margin:0 0 12px}
-label>input,label>select{display:block;margin-top:5px;color:var(--text)}
-select,input{width:100%;height:29px;font-size:12.5px;padding:0 9px;border:1px solid var(--border);border-radius:7px;background:var(--field);outline:none;box-shadow:0 1px 2px #00000003;transition:border-color .15s,box-shadow .15s}
-select{padding-right:28px}
-input::placeholder{color:var(--muted)}
-input:focus,select:focus{border-color:var(--focus);box-shadow:0 0 0 2px #a1a1aa1a}
-button{height:27px;font-size:12px;padding:0 10px;border:1px solid var(--border);border-radius:6px;background:var(--field);cursor:pointer;white-space:nowrap;transition:background .15s}
+[hidden]{display:none!important}
+html,body{max-width:100%;overflow-x:clip}
+body{margin:0;padding:10px 12px;background:transparent}
+button,input,select,textarea{font:inherit;color:var(--text)}
+button{height:30px;padding:0 12px;border:1px solid var(--border);border-radius:8px;background:var(--field);font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .12s,border-color .12s,opacity .12s}
 button:hover:not(:disabled){background:var(--hover)}
-button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
-button:disabled{color:var(--muted);opacity:.55;cursor:default}
-#daily,#redeem,#entry-daily,#entry-redeem{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
-#daily:hover:not(:disabled),#redeem:hover:not(:disabled),#entry-daily:hover:not(:disabled),#entry-redeem:hover:not(:disabled){filter:brightness(.92)}
-#daily:disabled,#redeem:disabled,#entry-daily:disabled,#entry-redeem:disabled{background:var(--soft);border-color:var(--border);color:var(--muted);opacity:1}
-#reload,#open{color:var(--muted)}
-.section-head{font-size:12px;font-weight:600;color:var(--muted);margin:10px 0 6px}
+button:active:not(:disabled){background:var(--ok-soft)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:none;border-color:var(--faint);box-shadow:0 0 0 3px var(--ring)}
+/* solid primaries: the two actions the user came here to do (OmniAI panel parity) */
+#daily,#redeem,#entry-daily{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
+#daily:hover:not(:disabled),#redeem:hover:not(:disabled),#entry-daily:hover:not(:disabled){background:var(--primary);opacity:.88}
+#daily:active:not(:disabled),#redeem:active:not(:disabled),#entry-daily:active:not(:disabled){background:var(--primary)}
+/* ghost: reachable but quiet (panel, reload, expand) */
+button.ghost{background:transparent;border-color:transparent;color:var(--muted);padding:0 8px}
+button.ghost:hover:not(:disabled){background:var(--hover);color:var(--text)}
+input,select{height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--field);font-size:12.5px}
+input::placeholder{color:var(--faint)}
+input{width:100%}
+select{padding-right:26px;min-width:0}
+.bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0;min-width:0}
+.bar>*{min-width:0}
+.bar>select{flex:1 1 150px}
+.section-head{margin:16px 0 6px;font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--muted)}
 .section-head.active{color:var(--text)}
-.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:2px 0 12px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin:0 0 10px}
-.tile{border:1px solid var(--border);border-radius:8px;background:var(--soft);padding:7px 9px;font-size:11.5px;color:var(--muted)}
-.tile b{display:block;font-size:15px;color:var(--text);font-variant-numeric:tabular-nums;margin-top:2px}
-.note{font-size:12px;color:var(--muted);margin:8px 0 0;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
-#hint{margin:-7px 0 12px}
+.code-field{margin-top:8px;width:100%}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:8px;margin:8px 0;min-width:0}
+.tile{padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:var(--soft);font-size:11.5px;color:var(--muted)}
+.tile b{display:block;margin-top:2px;font-size:15px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+.note{margin:6px 0;font-size:12px;color:var(--muted);overflow-wrap:anywhere;white-space:pre-wrap}
+#hint{margin:-4px 0 6px}
 #hint:empty,#status:empty,#history:empty,#upgrade:empty,#astra:empty,#invite:empty{display:none}
-#status{white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0 0;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--soft);font-size:12px;line-height:1.65}
-#history{max-height:170px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:12px;line-height:1.9;color:var(--text);margin:12px 0 0;padding:10px 0 0;border-top:1px solid var(--border);font-variant-numeric:tabular-nums}
-.footnote{border-top:1px solid var(--border);padding-top:10px;margin-top:12px}
-#importbar .note{margin:0}
-details{margin:0 0 12px;border:1px solid var(--border);border-radius:8px;background:var(--soft);padding:8px 10px}
+#status{margin:8px 0 0;font-size:12px;white-space:pre-line;overflow-wrap:anywhere}
+#history{margin:8px 0 0;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--soft);font-size:12px;line-height:1.7;color:var(--muted);white-space:pre-line;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;max-height:170px;overflow:auto}
+.footnote{margin-top:12px;padding-top:8px;border-top:1px solid var(--border);font-size:11px;color:var(--faint)}
+details{margin:8px 0;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--soft)}
 summary{cursor:pointer;font-size:12px;color:var(--muted)}
 details .note{margin:8px 0}
-details code{display:block;font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.5;background:var(--field);border:1px solid var(--border);border-radius:6px;padding:8px;overflow-wrap:anywhere;white-space:pre-wrap;color:var(--text)}
-[hidden]{display:none!important}
-.entry{padding:0}
-.entry .bar{margin:0}
-.entry #status{padding:0;border:0;background:none;margin:8px 0 0}
-@media(prefers-color-scheme:dark){:root{--text:#d4d4d8;--muted:#8e8e9a;--border:#393940;--field:#27272b;--soft:#2d2d32;--hover:#38383f;--primary:#dedee3;--on-primary:#27272b;--focus:#71717a}}
+details code{display:block;font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.5;background:var(--field);border:1px solid var(--border);border-radius:8px;padding:8px;overflow-wrap:anywhere;white-space:pre-wrap;color:var(--text)}
+#importbar{align-items:flex-start}
+#importbar .note{flex:1 1 160px;margin:6px 0 0}
+/* provider-card entry: wide field + inline action on row 1, actions on row 2.
+   .entry sits on <body>, so its padding must be declared on body.entry — a bare
+   .entry rule would outrank the body padding and glue content to the card edges.
+   The field must not set width:100%: as a grid item that resolves against the
+   track and pushes the button out of the grid. */
+body.entry{padding:8px 10px 10px}
+.entry .bar{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px;row-gap:14px;margin:0;align-items:center}
+.entry input{width:auto;min-width:0;height:34px;border-radius:4px;padding:0 12px}
+.entry #entry-redeem{height:34px;min-width:64px;border-radius:4px}
+.entry .entry-actions{grid-column:1/-1;display:flex;align-items:center;gap:10px}
+.entry button{flex:none;height:32px;border-radius:6px}
+.entry #entry-daily{min-width:96px}
+.entry #open{background:transparent;border-color:transparent;color:var(--faint);padding:0 8px}
+.entry #open:hover:not(:disabled){background:var(--hover);color:var(--text)}
+.entry #status{margin:8px 0 0;padding:0;border:0;background:none}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}

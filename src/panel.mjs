@@ -219,11 +219,11 @@ async function bodyOf(req) {
 // The full service page. Inline script/style are allowed by THIS service's CSP
 // (keyruo-verified in the host WebView after iframe navigation).
 function page(token) {
-  return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>OpenMinds 领取</title>
+  return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>OpenMinds 领取</title>
 <style>${UI_STYLE}</style></head>
 <body>
-<label>账号<select id="account" aria-label="目标账号"><option value="">正在读取…</option></select></label>
-<div id="hint" class="note"></div>
+<div class="bar"><button id="collapse" type="button" class="ghost" title="回到卡片里的两行入口">收起</button><select id="account" aria-label="目标账号"><option value="">正在读取…</option></select><button id="refresh" type="button" disabled>刷新状态</button><button id="reload" type="button" class="ghost">重新载入</button></div>
+<p id="hint" class="note"></p>
 <div id="importbar" class="bar" hidden><button id="import" type="button">从当前浏览器导入</button><span class="note">需要官网登录态才能领取/兑换；这里不需要输入密码。</span></div>
 <details id="paste-box"><summary>磁盘导入失败时粘贴会话</summary>
 <p class="note">在官网 openminds.one 已登录标签页按 F12 打开控制台，执行下面这行（只复制到剪贴板，不会自动读取），再回到这里粘贴。输入框已掩码，捕获后立即清空。</p>
@@ -243,10 +243,11 @@ function page(token) {
 <div id="invite" class="note"></div>
 </div>
 <p id="daily-head" class="section-head">每日补满</p>
-<div class="bar"><button id="daily" type="button" disabled>领取今日额度</button><button id="rewards" type="button" disabled>领取邀请</button><button id="refresh" type="button" disabled>刷新状态</button></div>
+<div class="bar"><button id="daily" type="button" disabled>领取今日额度</button><button id="rewards" type="button" disabled>领取邀请</button></div>
 <p id="redeem-head" class="section-head">兑换福利码</p>
-<label>兑换码<input id="code" type="password" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE}" placeholder="粘贴福利码，不是 sk- API key"></label>
-<div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button><button id="reload" type="button">重新载入</button></div>
+<input id="code" class="code-field" type="password" aria-label="福利码" autocomplete="off" spellcheck="false" maxlength="${MAX_CODE}" placeholder="粘贴福利码，不是 sk- API key">
+<p class="note">福利码区分大小写，每个码只能使用一次</p>
+<div class="bar"><button id="redeem" type="button" disabled>确认兑换</button><button id="lookup" type="button" disabled>兑换历史</button></div>
 <p id="status" role="status" aria-live="polite"></p>
 <div id="history" role="status" aria-live="polite"></div>
 <p class="note footnote">领取/兑换成功后会通知宿主刷新额度卡片 · 结果待核实时请先查兑换历史，不要重复提交</p>
@@ -258,6 +259,21 @@ const uncertain=new Set();
 // Entry view hint (?view=daily|redeem): highlight + scroll the matching section and
 // focus its control once usable. Never selects an account, never POSTs.
 const VIEW=(function(){const m=/[?&]view=(daily|redeem)(?:&|$)/.exec(location.search||'');return m?m[1]:''})();
+// A benefit code pasted in the provider card arrives as ?code=…; fill the field,
+// then drop it from the address bar so it does not linger in history. Never
+// auto-submits: the redeem button still requires an explicit click.
+const PRESET=(function(){const m=/[?&]code=([^&]*)/.exec(location.search||'');if(!m)return '';try{return decodeURIComponent(m[1]).trim()}catch(e){return ''}})();
+if(PRESET){$('code').value=PRESET;try{if(typeof history!=='undefined'&&history.replaceState)history.replaceState(null,'',location.pathname+(VIEW?'?view='+VIEW:''))}catch(e){}}
+// Collapse back to the two-row card entry. The entry reaches this page with a
+// push (location.assign), so one step back restores it together with its small
+// height; standing alone in a tab there is nothing behind, so say that instead
+// of navigating nowhere. ESC does the same. Never touches an account or a POST.
+const collapse=function(){
+try{if(typeof history!=='undefined'&&history.length>1){history.back();return}}catch(e){}
+$('status').textContent='已是最外层页面：关闭这张卡片即可收起。';
+};
+if($('collapse'))$('collapse').onclick=collapse;
+try{if(document&&document.addEventListener)document.addEventListener('keydown',function(e){if(e&&e.key==='Escape')collapse()})}catch(e){}
 let viewFocused=false;
 function applyView(){
 if(!VIEW||viewFocused)return;
@@ -266,7 +282,7 @@ if(head&&head.classList&&typeof head.classList.add==='function')head.classList.a
 const target=VIEW==='redeem'?$('code'):$('daily');
 if(target&&!target.disabled&&typeof target.focus==='function'){viewFocused=true;target.focus()}
 }
-const resize=function(){parent.postMessage({magpie:1,method:'size',params:{height:Math.min(560,Math.max(180,Math.ceil(document.body.getBoundingClientRect().height)))}},'*')};
+const resize=function(){parent.postMessage({magpie:1,method:'size',params:{height:Math.min(620,Math.max(200,Math.ceil(document.body.getBoundingClientRect().height)))}},'*')};
 new ResizeObserver(resize).observe(document.body);resize();
 const money=function(v){return typeof v==='number'&&Number.isFinite(v)?'$'+v.toFixed(2):'—'};
 const errorMessage=function(e){return e.status===403&&!e.code?'页面已更新，请点击「重新载入」后重新选择账号。':(e.message||'请求失败')};
@@ -429,6 +445,7 @@ $('account').onchange=function(){if(!busy)selectAccount()};
 $('code').oninput=controls;
 $('reload').onclick=function(){if(!busy)location.reload()};
 load();
+if(PRESET)setTimeout(function(){if($('code').value)$('code').focus()},60);
 if(VIEW){const h=$(VIEW==='redeem'?'redeem-head':'daily-head');if(h&&typeof h.scrollIntoView==='function')h.scrollIntoView({block:'start'})}
 </script></body></html>`
 }

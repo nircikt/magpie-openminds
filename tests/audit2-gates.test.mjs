@@ -9,8 +9,11 @@ import { spawnSync } from "node:child_process"
 import { validateSVGIcon } from "../scripts/svg-check.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-// Count this file's top-level declarations (including the local/github loop), so adding
-// a gate regression cannot silently leave the copied baseline too high.
+// This suite skips itself inside a fixture copy, so a fixture baseline is the main one
+// minus exactly what this suite contributes to a combined run. That contribution is
+// asserted rather than assumed: META_DECLARATIONS counts this file's declarations
+// (including the local/github loop) and the loop's two cases, so a new gate regression
+// here can never silently leave the copied baseline too high.
 const metaSource = await readFile(path.join(root, "tests/audit2-gates.test.mjs"), "utf8")
 const META_TEST_COUNT = (metaSource.match(/^test\(/gm) ?? []).length +
   2 * (metaSource.match(/^for \(const mode of \["local", "github"\]\) test\(/gm) ?? []).length

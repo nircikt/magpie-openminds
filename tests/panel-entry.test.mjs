@@ -35,14 +35,16 @@ function entrySandbox({ providerId = "openminds", options = {}, bodyHeight = 40 
   }
   const navigations = []
   const sizes = []
+  const listeners = {}
   const sandbox = {
     document: { getElementById: el, body: { getBoundingClientRect: () => ({ height: bodyHeight }) } },
     parent: { postMessage: m => sizes.push(m) },
-    location: { replace: u => navigations.push(u) },
+    location: { assign: u => navigations.push(u) },
+    window: { addEventListener: (type, fn) => { listeners[type] = fn } },
     magpie: { ready: Promise.resolve(), context: { provider: { id: providerId } }, options: { get: async () => options } },
   }
   vm.createContext(sandbox)
-  return { sandbox, el, navigations, sizes }
+  return { sandbox, el, navigations, sizes, listeners }
 }
 
 test("entry: both action buttons navigate only on click, to the correct view URLs", async () => {
@@ -112,7 +114,7 @@ test("entry: uiPort validation — bad values block, custom port honored, defaul
   }
 })
 
-test("entry: compact measured height posted on ready; metrics are 13px/27px", async () => {
+test("entry: compact measured height posted on ready; metrics are 13px/30px (OmniAI panel language)", async () => {
   const { sandbox, sizes } = entrySandbox({ bodyHeight: 41 })
   vm.runInContext(ENTRY_JS, sandbox)
   await flush()
@@ -121,7 +123,8 @@ test("entry: compact measured height posted on ready; metrics are 13px/27px", as
   assert.ok(ready.every(m => m.params.height >= 34 && m.params.height <= 120), "entry height stays compact")
   assert.ok(ready.some(m => m.params.height === 41), "height comes from the measured body rect")
   assert.match(ENTRY_CSS, /font-size:13px/)
-  assert.match(ENTRY_CSS, /button\{height:27px/)
+  assert.match(ENTRY_CSS, /button\{height:30px/)
+  assert.match(ENTRY_CSS, /\.entry input\{width:auto;min-width:0;height:34px/, "entry field keeps the wide 34px row")
 })
 
 test("entry HTML/CSS contract: external script, bridge, both labels, no inline token", () => {
@@ -131,6 +134,8 @@ test("entry HTML/CSS contract: external script, bridge, both labels, no inline t
   assert.ok(!ENTRY_HTML.includes("const TOKEN"))
   assert.ok(ENTRY_HTML.includes('id="entry-daily"'))
   assert.ok(ENTRY_HTML.includes('id="entry-redeem"'))
+  assert.ok(ENTRY_HTML.includes('id="code"'), "entry carries the shared code field row")
+  assert.ok(ENTRY_HTML.includes('class="ghost"'), "panel link is the quiet tertiary control")
   assert.ok(ENTRY_HTML.includes("每日补满"))
   assert.ok(ENTRY_HTML.includes("兑换福利码"))
   assert.ok(ENTRY_JS.includes("await magpie.ready"))
@@ -138,18 +143,37 @@ test("entry HTML/CSS contract: external script, bridge, both labels, no inline t
   assert.ok(ENTRY_JS.includes("3498"))
   assert.ok(ENTRY_JS.includes("http://localhost:"))
   assert.ok(!ENTRY_JS.includes("http://127.0.0.1"))
-  assert.ok(ENTRY_JS.includes("location.replace"))
+  assert.ok(ENTRY_JS.includes("location.assign"), "push, so the service page can go back to the entry")
+  assert.ok(!ENTRY_JS.includes("location.replace"), "replace would strand the user in the service page")
   assert.ok(ENTRY_CSS.includes("#entry-daily"))
   assert.ok(ENTRY_CSS.includes("#entry-redeem"))
   assert.ok(ENTRY_CSS.includes(".section-head"))
 })
 
+test("entry: a typed benefit code rides to the redeem view only, never posted from the shell", async () => {
+  const { sandbox, el, navigations } = entrySandbox()
+  vm.runInContext(ENTRY_JS, sandbox)
+  await flush()
+  el("code").value = "  GIFT-2026  "
+  el("entry-redeem").onclick()
+  assert.deepEqual(navigations, ["http://localhost:3498/?view=redeem&code=GIFT-2026"])
+  assert.equal(el("code").disabled, true, "field locks with the rest after navigating")
+  // Empty field still opens the redeem view instead of dead-ending.
+  const empty = entrySandbox()
+  vm.runInContext(ENTRY_JS, empty.sandbox)
+  await flush()
+  empty.el("entry-redeem").onclick()
+  assert.deepEqual(empty.navigations, ["http://localhost:3498/?view=redeem"])
+})
+
 // ---- service page sandbox: fake DOM with focus/classList/scrollIntoView ----
-function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFailPosts = 0, netFailStatus = 0, gateway502 = 0 } = {}) {
+function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFailPosts = 0, netFailStatus = 0, gateway502 = 0, historyLength = 1 } = {}) {
   const els = new Map()
   const focused = []
   const scrolled = []
   const classes = []
+  const backs = []
+  const listeners = {}
   let getFails = netFailGets, postFails = netFailPosts, statusFails = netFailStatus, gatewayFails = gateway502
   const el = id => {
     if (!els.has(id)) els.set(id, {
@@ -166,9 +190,10 @@ function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFai
   const calls = []
   const ok = data => ({ ok: true, status: 200, json: async () => data })
   const sandbox = {
-    document: { getElementById: el, createElement: () => ({ value: "", textContent: "", dataset: {} }), body: { getBoundingClientRect: () => ({ height: 320 }) } },
+    document: { getElementById: el, addEventListener: (type, fn) => { listeners[type] = fn }, createElement: () => ({ value: "", textContent: "", dataset: {} }), body: { getBoundingClientRect: () => ({ height: 320 }) } },
     parent: { postMessage() {} },
     location: { href: "http://localhost:3999/", search, reload() {} },
+    history: { length: historyLength, back: () => backs.push(1) },
     ResizeObserver: class { observe() {} },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: id => clearTimeout(id),
@@ -192,7 +217,7 @@ function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFai
     },
   }
   vm.createContext(sandbox)
-  return { sandbox, el, calls, focused, scrolled, classes }
+  return { sandbox, el, calls, focused, scrolled, classes, backs, listeners }
 }
 async function serviceScript() {
   const dir = mkdtempSync(join(tmpdir(), "om-entry-")); dirs.push(dir)
@@ -288,6 +313,61 @@ test("service: unknown or absent view value is ignored; redeem still requires co
   assert.deepEqual(JSON.parse(redeems[0].body), { account: "acc1", code: "GIFT-1", confirm: true })
 })
 
+test("service ?code=… preset: fills the field, never POSTs, and redeem still needs a click", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ search: "?view=redeem&code=GIFT-9" })
+  vm.runInContext(script, sandbox)
+  await flush()
+  assert.equal(el("code").value, "GIFT-9", "pasted code lands in the masked field")
+  assert.equal(calls.filter(c => c.method === "POST").length, 0, "preset never auto-submits")
+  assert.equal(el("redeem").disabled, true, "no account yet: redeem stays locked")
+  await select(el, flush)
+  assert.equal(el("redeem").disabled, false, "account + code make redeem clickable again")
+  el("redeem").onclick()
+  await flush()
+  const redeems = calls.filter(c => c.url.endsWith("/api/redeem"))
+  assert.equal(redeems.length, 1)
+  assert.deepEqual(JSON.parse(redeems[0].body), { account: "acc1", code: "GIFT-9", confirm: true })
+})
+
+test("service: 收起 walks one step back to the entry, never POSTs; a bare tab explains itself", async () => {
+  const script = await serviceScript()
+  const back = pageSandbox({ historyLength: 2 })
+  vm.runInContext(script, back.sandbox)
+  await flush()
+  back.el("collapse").onclick()
+  assert.equal(back.backs.length, 1, "one history step, not a fresh navigation")
+  assert.equal(back.el("status").textContent, "", "no complaint when there is an entry behind")
+  assert.equal(back.calls.filter(c => c.method === "POST").length, 0, "collapse never touches an account")
+  assert.equal(typeof back.listeners.keydown, "function")
+  back.listeners.keydown({ key: "Escape" })
+  assert.equal(back.backs.length, 2, "ESC collapses too")
+  // Standing alone in a tab there is nothing behind: say so instead of going nowhere.
+  const alone = pageSandbox({ historyLength: 1 })
+  vm.runInContext(script, alone.sandbox)
+  await flush()
+  alone.el("collapse").onclick()
+  assert.equal(alone.backs.length, 0)
+  assert.match(alone.el("status").textContent, /关闭这张卡片/)
+})
+
+test("entry: coming back re-arms the entry and shrinks the card again", async () => {
+  const { sandbox, el, navigations, sizes, listeners } = entrySandbox()
+  vm.runInContext(ENTRY_JS, sandbox)
+  await flush()
+  el("entry-daily").onclick()
+  assert.deepEqual(navigations, ["http://localhost:3498/?view=daily"])
+  assert.equal(el("entry-daily").disabled, true)
+  assert.equal(typeof listeners.pageshow, "function", "entry listens for a restore")
+  sizes.length = 0
+  listeners.pageshow({ persisted: true })
+  assert.equal(el("entry-daily").disabled, false, "restored entry is usable again")
+  assert.equal(el("open").disabled, false)
+  assert.ok(sizes.some(m => m.method === "size" && m.params.height <= 160), "card shrinks back to the entry height")
+  el("open").onclick()
+  assert.equal(navigations.length, 2, "and can navigate again")
+})
+
 test("HTTP: /?view=daily and /?view=redeem serve the same page with both section headers", async () => {
   const dir = mkdtempSync(join(tmpdir(), "om-entry-")); dirs.push(dir)
   writeFileSync(join(dir, "plugin-auth.json"), JSON.stringify({ openminds: { type: "api", key: "sk-test-aaa" } }))
@@ -306,6 +386,8 @@ test("HTTP: /?view=daily and /?view=redeem serve the same page with both section
       req.end()
     })
     assert.equal(res.status, 200)
+    assert.ok(res.body.includes('id="collapse"'), "every view can collapse back to the card entry")
+    assert.ok(res.body.includes("收起"))
     assert.ok(res.body.includes('id="daily-head"'))
     assert.ok(res.body.includes('id="redeem-head"'))
     assert.ok(res.body.includes("每日补满"))

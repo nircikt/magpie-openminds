@@ -131,7 +131,7 @@ test("service page: CSP, no-store, per-instance token, shared CSS, full UI", asy
   assert.match(page.headers["content-security-policy"], /frame-ancestors wails:/)
   assert.equal(page.headers["cache-control"], "no-store")
   assert.match(token, /^[0-9a-f]{64}$/)
-  assert.ok(page.body.includes("--text:#4b4b53")) // claim.css inlined
+  assert.ok(page.body.includes("--text:#18181b")) // claim.css inlined (OmniAI panel language)
   for (const label of ["领取今日", "领取邀请", "刷新状态", "确认兑换", "从当前浏览器导入", "磁盘导入失败时粘贴会话"]) assert.ok(page.body.includes(label), label)
   assert.ok(page.body.includes("localStorage.getItem('auth_token')"))
   assert.ok(page.body.includes('type="password"'))
@@ -159,7 +159,8 @@ test("bridge shell files: external script, localhost navigation, default port", 
   assert.ok(js.includes("3498"))
   assert.ok(js.includes("http://localhost:"))
   assert.ok(!js.includes("http://127.0.0.1")) // Wails blocks 127 navigation
-  assert.ok(js.includes("location.replace"))
+  assert.ok(js.includes("location.assign")) // push: the service page can walk back to the entry
+  assert.ok(!js.includes("location.replace")) // replace would strand the user in the service page
 })
 
 test("accounts: opaque hash ids, no key/email leakage, session flag", async () => {
