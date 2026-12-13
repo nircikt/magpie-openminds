@@ -17,6 +17,7 @@ const ENTRY_JS = readFileSync(join(root, "ui/claim.js"), "utf8")
 const ENTRY_HTML = readFileSync(join(root, "ui/claim.html"), "utf8")
 const ENTRY_CSS = readFileSync(join(root, "ui/claim.css"), "utf8")
 const flush = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)) }
+const until = async (fn, ms = 8000) => { const t = Date.now(); while (!fn() && Date.now() - t < ms) await new Promise(r => setTimeout(r, 50)); assert.ok(fn(), "condition not met within deadline") }
 
 const live = []
 const dirs = []
@@ -144,11 +145,12 @@ test("entry HTML/CSS contract: external script, bridge, both labels, no inline t
 })
 
 // ---- service page sandbox: fake DOM with focus/classList/scrollIntoView ----
-function pageSandbox({ search = "", status, statusError } = {}) {
+function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFailPosts = 0, netFailStatus = 0, gateway502 = 0 } = {}) {
   const els = new Map()
   const focused = []
   const scrolled = []
   const classes = []
+  let getFails = netFailGets, postFails = netFailPosts, statusFails = netFailStatus, gatewayFails = gateway502
   const el = id => {
     if (!els.has(id)) els.set(id, {
       id, value: "", textContent: "", disabled: false, hidden: false, dataset: {}, selectedOptions: [], children: [],
@@ -168,11 +170,17 @@ function pageSandbox({ search = "", status, statusError } = {}) {
     parent: { postMessage() {} },
     location: { href: "http://localhost:3999/", search, reload() {} },
     ResizeObserver: class { observe() {} },
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: id => clearTimeout(id),
     URL,
     fetch: async (url, init) => {
       const u = String(url)
       calls.push({ url: u, method: (init && init.method) || "GET", body: init && init.body })
+      if (((init && init.method) || "GET") === "GET") { if (getFails > 0) { getFails--; throw new TypeError("Failed to fetch") } }
+      else if (postFails > 0 && new URL(u).pathname === "/api/redeem") { postFails--; throw new TypeError("Failed to fetch") }
       const p = new URL(u).pathname
+      if (p === "/api/status" && statusFails > 0) { statusFails--; throw new TypeError("Failed to fetch") }
+      if (p === "/api/accounts" && gatewayFails > 0) { gatewayFails--; return { ok: false, status: 502, json: async () => ({ message: "Bad Gateway" }) } }
       if (p === "/api/accounts") return ok({ accounts: [{ id: "acc1", label: "账号 acc1", session: true }] })
       if (p === "/api/status") {
         if (statusError) return { ok: false, status: 403, json: async () => statusError }
@@ -319,4 +327,65 @@ test("service: gate 403 keeps the reload hint; a tool 403 shows the vendor messa
     await select(el, flush)
     assert.equal(el("status").textContent, expected)
   }
+})
+
+test("service: transient GET network failure auto-retries and recovers without user action", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ netFailGets: 2 })
+  vm.runInContext(script, sandbox)
+  await until(() => el("account").children.length === 2)
+  const gets = calls.filter(c => c.method === "GET" && c.url.endsWith("/api/accounts"))
+  assert.equal(gets.length, 3, "two transient failures then one success")
+  assert.equal(el("status").textContent, "", "no error left behind after recovery")
+})
+
+test("service: POST network failure is never retried and locks the account as uncertain", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ netFailPosts: 1 })
+  vm.runInContext(script, sandbox)
+  await flush()
+  await select(el, flush)
+  el("code").value = "GIFT-1"
+  el("code").oninput()
+  assert.equal(el("redeem").disabled, false, "redeem must be enabled before the click")
+  el("redeem").onclick()
+  await flush()
+  const redeems = calls.filter(c => c.url.endsWith("/api/redeem"))
+  assert.equal(redeems.length, 1, "a dispatched write must never be auto-resent: " + JSON.stringify(calls.map(c => c.method + " " + c.url)))
+  assert.match(el("status").textContent, /网络中断/)
+  assert.match(el("status").textContent, /待核实/)
+  assert.ok(!el("status").textContent.includes("重新载入"), "uncertain guidance must not suggest a reload that clears the in-memory anti-resubmit lock")
+  assert.equal(el("redeem").disabled, true, "uncertain account blocks further redeem clicks")
+})
+
+test("service: persistent GET network failure shows Chinese guidance and schedules exactly one recovery", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ netFailGets: 99 })
+  vm.runInContext(script, sandbox)
+  const gets = () => calls.filter(c => c.method === "GET" && c.url.endsWith("/api/accounts")).length
+  await until(() => gets() >= 6)
+  assert.match(el("status").textContent, /网络中断：宿主可能刚重载，请点「重新载入」。/)
+  assert.equal(gets(), 6, "initial three attempts plus one scheduled recovery of three")
+  await new Promise(r => setTimeout(r, 3000))
+  assert.equal(gets(), 6, "no infinite retry loop while the page stays open")
+})
+
+test("service: read-only POST (status) retries transient network failure like a GET", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ netFailStatus: 2 })
+  vm.runInContext(script, sandbox)
+  await flush()
+  await select(el, flush)
+  await until(() => calls.filter(c => c.url.endsWith("/api/status")).length === 3 && el("cards").hidden === false)
+  assert.equal(calls.filter(c => c.url.endsWith("/api/status")).length, 3, "status is a read: two failures then one success")
+  assert.equal(el("cards").hidden, false)
+})
+
+test("service: GET 502 from a handing-over host retries like a network failure", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ gateway502: 2 })
+  vm.runInContext(script, sandbox)
+  await until(() => el("account").children.length === 2)
+  assert.equal(calls.filter(c => c.method === "GET" && c.url.endsWith("/api/accounts")).length, 3)
+  assert.equal(el("status").textContent, "", "502 retries leave no error behind after recovery")
 })

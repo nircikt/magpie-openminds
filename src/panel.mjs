@@ -253,7 +253,7 @@ function page(token) {
 <script>
 const TOKEN=${jsonEscape(token)};
 const $=function(id){return document.getElementById(id)};
-let busy=false,ready=false,sessionOK=false,current=null,gen=0;
+let busy=false,ready=false,sessionOK=false,current=null,gen=0,netRetry=false;
 const uncertain=new Set();
 // Entry view hint (?view=daily|redeem): highlight + scroll the matching section and
 // focus its control once usable. Never selects an account, never POSTs.
@@ -287,8 +287,22 @@ $('code').disabled=busy||!sessionOK;
 $('reload').disabled=busy;
 applyView();
 }
+const RETRY_PATHS=['api/accounts','api/status','api/history'];
 async function api(path,body){
-const r=await fetch(new URL(path,location.href),{method:body?'POST':'GET',headers:{'x-openminds-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+const init={method:body?'POST':'GET',headers:{'x-openminds-ui-token':TOKEN,...(body?{'content-type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})};
+const url=new URL(path,location.href);
+const retryable=RETRY_PATHS.indexOf(path)>=0;
+let r;
+for(let attempt=0;;attempt++){
+try{r=await fetch(url,init)}
+catch(e){
+// Read-only endpoints (accounts/status/history) ride out transient failures; writes never retry.
+if(!retryable||attempt>=2)throw Object.assign(new Error('网络中断：宿主可能刚重载，请点「重新载入」。'),{network:true,cause:e});
+await new Promise(function(res){setTimeout(res,400*(attempt+1))});continue;
+}
+if(retryable&&attempt<2&&(r.status===502||r.status===503||r.status===504)){await new Promise(function(res){setTimeout(res,400*(attempt+1))});continue}
+break;
+}
 let out;try{out=await r.json()}catch(e){if(r.ok)throw e}
 if(!r.ok)throw Object.assign(new Error(out&&out.message||'请求失败'),{status:r.status,code:out&&out.code});
 return out;
@@ -346,9 +360,9 @@ const r=await api('api/accounts');
 const sel=$('account');sel.replaceChildren();
 const first=document.createElement('option');first.value='';first.textContent='请选择账号';sel.append(first);
 for(const a of r.accounts){const o=document.createElement('option');o.value=a.id;o.textContent=a.label;o.dataset.session=a.session?'1':'0';sel.append(o)}
-ready=true;
+ready=true;netRetry=false;$('status').textContent='';
 $('hint').textContent=r.accounts.length?'':'请先在 magpie 的 OpenMinds 登录方式中填入站点 API key。';
-}catch(e){$('status').textContent=errorMessage(e)}
+}catch(e){$('status').textContent=errorMessage(e);if(e.network&&!ready&&!netRetry){netRetry=true;setTimeout(function(){if(!ready)load()},2500)}}
 controls();resize();
 }
 async function write(path,body,okText){
@@ -369,7 +383,7 @@ $('status').textContent=(r.message||'未完成')+(r.ambiguous?'\\n结果待核�
 }
 }catch(e){
 if(e.status>=400&&e.status<500){$('status').textContent=errorMessage(e)+'\\n本次未提交，请处理提示后手动操作。';}
-else{uncertain.add(a);if(path==='api/redeem')$('code').value='';$('status').textContent=errorMessage(e)+'\\n提交结果待核实，请先查兑换历史。';}
+else{uncertain.add(a);if(path==='api/redeem')$('code').value='';const msg=e.network?'网络中断：连接失败。':errorMessage(e);$('status').textContent=msg+'\\n提交结果待核实，请先查兑换历史。';}
 }finally{busy=false;controls();resize()}
 }
 $('daily').onclick=function(){if(!$('daily').disabled)write('api/claim_daily',{},'领取成功')};
