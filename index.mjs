@@ -127,6 +127,43 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
             return undefined
           },
         },
+        {
+          // 账号/登录区的一键登录选项：读取本机浏览器里已登录的 openminds.one 官网会话，
+          // 校验后导入（领取/兑换用），聊天 API Key 原样保留。与 OmniAI 的 type:"oauth"
+          // 浏览器导入同契约：authorize 即时返回 {method:"auto", callback}，不联网不抛错；
+          // 真正读取浏览器只在用户点选后由 callback 执行。
+          type: "oauth",
+          label: "导入浏览器官网登录（领取 / 兑换，保留现有 Key）",
+          async authorize() {
+            return {
+              url: "https://openminds.one/login",
+              method: "auto",
+              instructions: "读取本机 Chrome/Edge 中 openminds.one 的现有登录并校验导入；聊天 API Key 不变。请先在浏览器登录官网。",
+              callback: async () => {
+                try {
+                  const getAuth = options?.getAuth
+                  const auth = typeof getAuth === "function" ? await Promise.resolve().then(() => getAuth()).catch(() => null) : null
+                  const account = await resolveAccount(undefined, { getAuth, signal: AbortSignal.timeout(45_000) })
+                  const result = await tools.import_browser_session.execute({ account: account.id }, { signal: AbortSignal.timeout(45_000) })
+                  if (!result?.success) return { type: "failed", error: result?.message || "未找到匹配的浏览器官网登录，请先在浏览器登录 openminds.one 再导入" }
+                  return {
+                    type: "success",
+                    key: keyOf(auth) || account.key,
+                    metadata: { ...(auth?.metadata || {}), sessionSource: "browser", sessionImportedAt: new Date().toISOString() },
+                  }
+                } catch (error) {
+                  const raw = String(error?.message ?? error ?? "导入失败")
+                  const msg = /account_not_found|account_ambiguous/.test(raw)
+                    ? "请先在上方添加站点 API Key（多账号时选定一个），再导入浏览器官网登录"
+                    : error?.requiresImport
+                      ? "浏览器里没有可用的官网登录，请先在浏览器登录 openminds.one 再导入"
+                      : raw
+                  return { type: "failed", error: msg.slice(0, 500) }
+                }
+              },
+            }
+          },
+        },
       ],
 
       async loader(getAuth) {
@@ -239,6 +276,7 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
     _internal: {
       consoleClient,
       resolveAccount,
+      tools,
       mapConsoleWindows,
       hostClaimOutcome,
       panel: panel ?? null,

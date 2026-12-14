@@ -70,8 +70,44 @@ test("loader：带 key 返回 relay.fetch，Bearer 样式 key 被归一", async 
 test("auth 未声明 refresh（静态 key 不做伪续期，宿主会写坏账号）", async () => {
   const p = await OpenMindsPlugin()
   assert.equal(p.auth.refresh, undefined)
-  assert.equal(p.auth.methods.length, 1)
+  assert.equal(p.auth.methods.length, 2)
   assert.equal(p.auth.methods[0].type, "api")
+  assert.equal(p.auth.methods[1].type, "oauth")
+})
+
+test("auth.methods 含浏览器导入登录（type=oauth）：authorize 即时返回 auto 流程，不联网不抛错", async () => {
+  const p = await OpenMindsPlugin()
+  const oauth = p.auth.methods.find((m) => m.type === "oauth")
+  assert.ok(oauth, "账号/登录区必须有浏览器导入登录选项")
+  assert.match(oauth.label, /导入浏览器/)
+  const initKey = Object.keys(oauth).find((k) => typeof oauth[k] === "function")
+  assert.ok(initKey, "oauth 方式自带即时 init 函数")
+  const flow = await oauth[initKey]()
+  assert.equal(flow.method, "auto")
+  assert.equal(typeof flow.callback, "function")
+  assert.match(flow.instructions, /openminds\.one/)
+})
+
+test("oauth callback：导入成功保留 Key 并标 sessionSource=browser；失败回 type=failed 不抛", async () => {
+  const okPlugin = await OpenMindsPlugin({ magpie: { account: () => "openminds" } }, {
+    getAuth: async () => ({ type: "api", key: "sk-oauth-test", metadata: { email: "u@example.invalid" } }),
+    ui: false,
+    fetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+  })
+  // 注入一个成功的 import_browser_session（真实浏览器读取在集成测试覆盖；这里只验 callback 装配）
+  okPlugin._internal.tools.import_browser_session.execute = async () => ({ success: true, signedIn: true, expiresAt: 123 })
+  const oauth = okPlugin.auth.methods.find((m) => m.type === "oauth")
+  const flow = await oauth.authorize()
+  const ok = await flow.callback()
+  assert.equal(ok.type, "success")
+  assert.equal(ok.key, "sk-oauth-test", "聊天 Key 原样保留")
+  assert.equal(ok.metadata.sessionSource, "browser")
+  assert.equal(ok.metadata.email, "u@example.invalid", "既有 metadata 不丢")
+  // 失败：import 抛 requiresImport → type=failed，友好指引，不抛裸异常
+  okPlugin._internal.tools.import_browser_session.execute = async () => { throw Object.assign(new Error("expired"), { requiresImport: true }) }
+  const bad = await flow.callback()
+  assert.equal(bad.type, "failed")
+  assert.match(bad.error, /登录 openminds\.one/)
 })
 
 test("provider.models：未登录回退静态；有 key 时读动态目录", async () => {

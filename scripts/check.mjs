@@ -44,6 +44,16 @@ ok(typeof plugin.config === "function", "config 存在")
 ok(typeof plugin.auth?.loader === "function", "auth.loader 存在")
 ok(plugin.auth.provider === "openminds", "auth.provider = openminds")
 ok(plugin.auth.methods?.[0]?.type === "api", "api key 登录")
+const oauthMethod = (plugin.auth.methods ?? []).find((m) => m.type === "oauth")
+ok(!!oauthMethod, "auth.methods 含浏览器官网登录导入（type=oauth）")
+if (oauthMethod) {
+  const initKey = Object.keys(oauthMethod).find((k) => typeof oauthMethod[k] === "function")
+  ok(!!initKey, "oauth 方式自带即时 init 函数")
+  let flow, flowError
+  try { flow = await oauthMethod[initKey]() } catch (error) { flowError = error }
+  ok(!flowError, `oauth init 不联网不抛错（${flowError?.message ?? "无错"}）`)
+  ok(flow?.method === "auto" && typeof flow?.callback === "function", "oauth 走 auto 流程且提供 callback")
+}
 ok(plugin.auth.refresh === undefined, "静态 key 不声明 refresh")
 ok(typeof plugin.provider?.models === "function", "provider.models 存在")
 ok(plugin.provider.id === "openminds", "provider.id = openminds")

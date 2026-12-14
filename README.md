@@ -95,7 +95,7 @@ node scripts/verify-release.mjs . v0.1.0 "github:nircikt/magpie-openminds"
 ```
 
 > PowerShell 与 cmd 都不会展开 `tests/*.test.mjs`，所以不要用 `node --test tests/*.test.mjs` 当门禁命令；CI 与本地都走 `npm test`。
-`node --test` 自身对「空目录 / 删掉整份测试文件」都返回 0，因此主门禁核对**运行条数**（当前基线 438）与必需文件清单；门禁元测试运行隔离副本时，会从副本基线中扣除被排除的 11 条元测试，避免把副本自身排除误报成回归。
+`node --test` 自身对「空目录 / 删掉整份测试文件」都返回 0，因此主门禁核对**运行条数**（当前基线 440）与必需文件清单；门禁元测试运行隔离副本时，会从副本基线中扣除被排除的 11 条元测试，避免把副本自身排除误报成回归。
 
 测试分层：
 

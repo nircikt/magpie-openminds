@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.3
+
+### 新增（账号/登录区的一键浏览器登录选项）
+
+- **`auth.methods` 增加 `type:"oauth"` 登录方式**：在供应商设置的账号/登录区（与「API Key」「添加另一个密钥」同处）出现「导入浏览器官网登录（领取 / 兑换，保留现有 Key）」选项。点它即读取本机 Chrome/Edge 中已登录的 openminds.one 官网会话，校验后导入，聊天 API Key 原样保留。与 OmniAI 的浏览器导入登录同契约：`authorize` 即时返回 `{method:"auto", callback}`，不联网不抛错；真正读取浏览器只在用户点选后由 `callback` 执行。
+- 导入成功返回 `type:"success"` 并保留 Key、标记 `metadata.sessionSource="browser"`；失败返回 `type:"failed"` 与友好指引（未登录官网 / 需先添加 API Key），不抛裸异常。
+- `_internal` 暴露 `tools` 作测试接缝（不重新注册 MCP 工具面）。
+- 新增 2 条契约回归（oauth 登录选项形状与即时 init、callback 成功保留 Key/失败回 failed）；`scripts/check.mjs` 增加 oauth 登录门禁。主基线 438→440。
+
 ## 0.3.2
 
 ### 改进（UI：一键从浏览器导入官网会话）
