@@ -37,5 +37,5 @@
 - provider id 固定 `openminds`；聊天账号仍 `{type:'api',key}`。
 - 官网 sidecar 单独保存并按 scope/key 指纹/uid 绑定；Windows DPAPI，其他系统受限文件权限。
 - provider panel 为宿主桥接入口，用户点击后进入本机页面；Host/Origin/请求令牌校验与 CSP 限定本机交互。
-- 不创建额外签到定时器；宿主 checkin、卡片动作、同包工具共享业务层。
+- 不创建额外签到定时器；宿主 checkin、卡片动作与面板共享业务层。
 - 额度路由只使用权威 used 百分比；永久和 Astra 钱包只报告 balance，不填伪造 used=0。

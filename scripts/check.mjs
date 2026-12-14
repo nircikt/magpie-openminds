@@ -51,8 +51,7 @@ ok(plugin.auth.maxConcurrency === pkg.magpie?.maxConcurrency, `auth.maxConcurren
 ok(typeof plugin.auth.usage === "function", "usage 存在")
 ok(plugin._internal?.PROVIDER === "openminds", "_internal.PROVIDER")
 ok(typeof plugin.auth.checkin === "function" && typeof plugin.auth.action === "function", "签到与卡片动作已装配")
-const toolNames = ["claim_status", "claim_daily", "claim_rewards", "redeem_code", "redeem_history", "import_browser_session", "import_session"]
-ok(toolNames.every(name => typeof plugin.tool?.[name]?.execute === "function" && plugin.tool[name].args?.type === "object" && plugin.tool[name].args.additionalProperties === false), "七个同包工具与严格 schema 齐全")
+ok(plugin.tool === undefined, "不向宿主注册 MCP 工具（领取/兑换走供应商面板与宿主签到）")
 ok(pkg.magpie?.panels?.some(panel => panel.slot === "provider" && panel.file === "./ui/claim.html") && existsSync(path.join(root, "ui/claim.html")), "provider 领取兑换入口随包存在")
 ok(["src", "ui", "tests", "scripts"].every(dir => pkg.files?.includes(dir)), "发行包保留运行时代码、UI 与验收门禁")
 

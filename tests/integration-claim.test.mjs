@@ -40,7 +40,7 @@ test('real plugin falls back to console, preserves wallet separation and exposes
   assert.equal(out.windows[0].display, '余 $180.00')
   assert.equal(out.actions.length, 4)
   assert.equal(out.signIn, 'kept')
-  assert.deepEqual(Object.keys(p.tool).sort(), ['claim_status', 'claim_daily', 'claim_rewards', 'redeem_code', 'redeem_history', 'import_browser_session', 'import_session'].sort())
+  assert.equal(p.tool, undefined, "MCP 工具面已移除")
   assert.equal(p.auth.methods[0].type, 'api')
   assert.equal((await p.auth.checkin(f.getAuth)).outcome, 'done')
   assert.equal(urls.filter(x => x.endsWith('/claim/api/daily')).length, 0)

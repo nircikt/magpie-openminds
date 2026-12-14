@@ -236,8 +236,6 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
       },
     },
 
-    tool: tools,
-
     _internal: {
       consoleClient,
       resolveAccount,

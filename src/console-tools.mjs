@@ -1,4 +1,6 @@
-// Same-package account tools. Account slots are explicit; console sessions never replace chat keys.
+// Panel account actions. They stay internal to the provider card and are not
+// registered as MCP tools; account slots are explicit and console sessions never
+// replace chat keys.
 import { readAuthStore, accountsOf, configDirOf, importBrowserSession, importSessionValues, sessionSummary } from "./session.mjs"
 
 const accountSchema = { type: "string", minLength: 1, maxLength: 320, pattern: "^openminds(?:#[^#\\s]+)?$", description: "OpenMinds account slot (openminds or openminds#id)" }

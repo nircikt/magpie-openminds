@@ -35,10 +35,11 @@ test("package.json 的 magpie 元数据齐全且与代码常量一致", () => {
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
 })
 
-test("工厂返回 provider 与同包 tools，且 config 是函数",  async () => {
+test("工厂只返回 provider 面，不注册 MCP 工具",  async () => {
   assert.equal(typeof factory, "function")
   const plugin = await factory({})
-  assert.deepEqual(Object.keys(plugin).sort(), ["_internal", "auth", "provider", "config", "tool"].sort())
+  assert.deepEqual(Object.keys(plugin).sort(), ["_internal", "auth", "provider", "config"].sort())
+  assert.equal(plugin.tool, undefined, "领取/兑换只走供应商面板与宿主签到，不进入 MCP 工具列表")
   assert.equal(typeof plugin.config, "function")
 })
 

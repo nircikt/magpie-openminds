@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+### 变更（精简）
+
+- **移除插件的 MCP 工具面**：不再向宿主注册 `claim_status`、`claim_daily`、`claim_rewards`、`redeem_code`、`redeem_history`、`import_browser_session`、`import_session` 七个工具，agent 的 MCP 工具列表里不再出现 `magpie-openminds_*`，也不再占用每轮的上下文。
+- 领取、兑换、邀请奖励与官网会话导入仍可在供应商卡片的面板里完成，并继续与宿主每日签到、卡片动作共用同一业务层与持久防重记录；行为不变。
+- 门禁改为反向断言（工厂不返回 `tool`），`scripts/check.mjs`、`tests/selfcheck.test.mjs`、`tests/integration-claim.test.mjs` 三处锁定「无 MCP 工具」；主基线维持 428。
+
 ## 0.2.4
 
 ### 修复（UI）
