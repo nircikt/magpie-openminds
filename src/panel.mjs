@@ -263,6 +263,10 @@ const VIEW=(function(){const m=/[?&]view=(daily|redeem)(?:&|$)/.exec(location.se
 // then drop it from the address bar so it does not linger in history. Never
 // auto-submits: the redeem button still requires an explicit click.
 const PRESET=(function(){const m=/[?&]code=([^&]*)/.exec(location.search||'');if(!m)return '';try{return decodeURIComponent(m[1]).trim()}catch(e){return ''}})();
+// One-click browser import from the card entry (?import=1): auto-select the sole
+// account and run the browser import once. Explicit user click on the entry button
+// is the consent; import only reads the browser login and verifies it (no quota write).
+const IMPORT=/[?&]import=1(?:&|$)/.test(location.search||'');
 if(PRESET){$('code').value=PRESET;try{if(typeof history!=='undefined'&&history.replaceState)history.replaceState(null,'',location.pathname+(VIEW?'?view='+VIEW:''))}catch(e){}}
 // Collapse back to the two-row card entry. The entry reaches this page with a
 // push (location.assign), so one step back restores it together with its small
@@ -428,6 +432,7 @@ else{$('status').textContent=(r.message||'导入失败')+'\\n请先在浏览器�
 }catch(e){$('status').textContent=errorMessage(e)+'\\n请先在浏览器登录 openminds.one 再导入，或使用下方粘贴会话。';}
 finally{busy=false;controls();resize()}
 };
+var doBrowserImport=$('import').onclick;
 $('import-paste').onclick=async function(){
 if(busy||!$('account').value)return;
 const raw=$('session-json').value.trim();
@@ -444,7 +449,13 @@ finally{busy=false;controls();resize()}
 $('account').onchange=function(){if(!busy)selectAccount()};
 $('code').oninput=controls;
 $('reload').onclick=function(){if(!busy)location.reload()};
-load();
+load().then(async function(){
+if(!IMPORT)return;
+const sel=$('account');
+if(sel.children.length===2){sel.value=sel.children[1].value;await selectAccount();}
+if(sel.value)await doBrowserImport();
+else if(sel.children.length>1)$('status').textContent='请先在上方选择账号，再点「从当前浏览器导入」。';
+});
 if(PRESET)setTimeout(function(){if($('code').value)$('code').focus()},60);
 if(VIEW){const h=$(VIEW==='redeem'?'redeem-head':'daily-head');if(h&&typeof h.scrollIntoView==='function')h.scrollIntoView({block:'start'})}
 </script></body></html>`

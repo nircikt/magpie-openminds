@@ -43,7 +43,7 @@
     const go = (query) => {
       if (gone) return
       gone = true
-      for (const id of ["entry-daily", "entry-redeem", "open"]) document.getElementById(id).disabled = true
+      for (const id of ["entry-import", "entry-daily", "entry-redeem", "open"]) document.getElementById(id).disabled = true
       if (code) code.disabled = true
       parent.postMessage({ magpie: 1, method: "size", params: { height: 560 } }, "*")
       // assign, not replace: the service page's「收起」walks one step back to this
@@ -54,7 +54,7 @@
     // the card shrinks again after「收起」rather than keeping the service height.
     const reset = () => {
       gone = false
-      for (const id of ["entry-daily", "entry-redeem", "open"]) {
+      for (const id of ["entry-import", "entry-daily", "entry-redeem", "open"]) {
         const node = document.getElementById(id)
         if (node) node.disabled = false
       }
@@ -79,6 +79,8 @@
     }
     document.getElementById("entry-redeem").disabled = false
     document.getElementById("entry-redeem").onclick = redeem
+    document.getElementById("entry-import").disabled = false
+    document.getElementById("entry-import").onclick = () => go("?import=1")
     document.getElementById("entry-daily").disabled = false
     document.getElementById("entry-daily").onclick = () => go("?view=daily")
     document.getElementById("open").disabled = false

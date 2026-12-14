@@ -134,6 +134,8 @@ test("entry HTML/CSS contract: external script, bridge, both labels, no inline t
   assert.ok(!ENTRY_HTML.includes("const TOKEN"))
   assert.ok(ENTRY_HTML.includes('id="entry-daily"'))
   assert.ok(ENTRY_HTML.includes('id="entry-redeem"'))
+  assert.ok(ENTRY_HTML.includes('id="entry-import"'), "card entry carries a one-click browser-import button")
+  assert.ok(ENTRY_HTML.includes("从浏览器导入"))
   assert.ok(ENTRY_HTML.includes('id="code"'), "entry carries the shared code field row")
   assert.ok(ENTRY_HTML.includes('class="ghost"'), "panel link is the quiet tertiary control")
   assert.ok(ENTRY_HTML.includes("每日补满"))
@@ -167,7 +169,7 @@ test("entry: a typed benefit code rides to the redeem view only, never posted fr
 })
 
 // ---- service page sandbox: fake DOM with focus/classList/scrollIntoView ----
-function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFailPosts = 0, netFailStatus = 0, gateway502 = 0, historyLength = 1 } = {}) {
+function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFailPosts = 0, netFailStatus = 0, gateway502 = 0, historyLength = 1, accounts = [{ id: "acc1", label: "账号 acc1", session: true }], importResult = { success: true } } = {}) {
   const els = new Map()
   const focused = []
   const scrolled = []
@@ -206,7 +208,8 @@ function pageSandbox({ search = "", status, statusError, netFailGets = 0, netFai
       const p = new URL(u).pathname
       if (p === "/api/status" && statusFails > 0) { statusFails--; throw new TypeError("Failed to fetch") }
       if (p === "/api/accounts" && gatewayFails > 0) { gatewayFails--; return { ok: false, status: 502, json: async () => ({ message: "Bad Gateway" }) } }
-      if (p === "/api/accounts") return ok({ accounts: [{ id: "acc1", label: "账号 acc1", session: true }] })
+      if (p === "/api/accounts") return ok({ accounts })
+      if (p === "/api/import") return ok(importResult)
       if (p === "/api/status") {
         if (statusError) return { ok: false, status: 403, json: async () => statusError }
         return ok(status || { success: true, enabled: true, claimed_today: false, available: 4, target_usd: 10, balance: 6, used_today: 2, rewards: { count: 0, usd: 0 } })
@@ -470,4 +473,59 @@ test("service: GET 502 from a handing-over host retries like a network failure",
   await until(() => el("account").children.length === 2)
   assert.equal(calls.filter(c => c.method === "GET" && c.url.endsWith("/api/accounts")).length, 3)
   assert.equal(el("status").textContent, "", "502 retries leave no error behind after recovery")
+})
+
+test("entry: 从浏览器导入 button navigates to ?import=1 on click and locks the entry", async () => {
+  const { sandbox, el, navigations } = entrySandbox()
+  vm.runInContext(ENTRY_JS, sandbox)
+  await flush()
+  assert.equal(el("entry-import").disabled, false)
+  assert.equal(navigations.length, 0, "no navigation before click")
+  el("entry-import").onclick()
+  assert.deepEqual(navigations, ["http://localhost:3498/?import=1"])
+  for (const id of ["entry-import", "entry-daily", "entry-redeem", "open"]) assert.equal(el(id).disabled, true, id + " locks after one click")
+})
+
+test("service ?import=1: sole account auto-selected and browser import runs once (one click from the card)", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ search: "?import=1" })
+  vm.runInContext(script, sandbox)
+  await until(() => calls.some(c => c.url.endsWith("/api/import")))
+  assert.equal(el("account").value, "acc1", "the only account is auto-selected")
+  const imports = calls.filter(c => c.url.endsWith("/api/import"))
+  assert.equal(imports.length, 1, "browser import runs exactly once")
+  assert.deepEqual(JSON.parse(imports[0].body), { account: "acc1" })
+  assert.equal(calls.filter(c => /claim_daily|claim_rewards|api\/redeem/.test(c.url)).length, 0, "import never claims or redeems")
+})
+
+test("service ?import=1: import failure surfaces guidance and is not auto-retried", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ search: "?import=1", importResult: { success: false, message: "浏览器中没有可用的官网登录态" } })
+  vm.runInContext(script, sandbox)
+  await until(() => calls.some(c => c.url.endsWith("/api/import")))
+  await flush()
+  assert.match(el("status").textContent, /浏览器中没有可用的官网登录态/)
+  assert.match(el("status").textContent, /登录 openminds\.one/)
+  assert.equal(calls.filter(c => c.url.endsWith("/api/import")).length, 1, "a failed import is not auto-resent")
+})
+
+test("service ?import=1: multiple accounts are not auto-imported; the user must choose", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ search: "?import=1", accounts: [{ id: "acc1", label: "账号 acc1", session: true }, { id: "acc2", label: "账号 acc2", session: false }] })
+  vm.runInContext(script, sandbox)
+  await until(() => el("account").children.length === 3)
+  await flush()
+  assert.equal(el("account").value, "", "no silent pick among several accounts")
+  assert.equal(calls.filter(c => c.url.endsWith("/api/import")).length, 0, "no import before an explicit account choice")
+  assert.match(el("status").textContent, /请先在上方选择账号/)
+})
+
+test("service: normal open (no ?import=1) still requires explicit account selection", async () => {
+  const script = await serviceScript()
+  const { sandbox, el, calls } = pageSandbox({ search: "" })
+  vm.runInContext(script, sandbox)
+  await until(() => el("account").children.length === 2)
+  await flush()
+  assert.equal(el("account").value, "", "normal flow does not auto-select")
+  assert.equal(calls.filter(c => c.url.endsWith("/api/import")).length, 0, "normal flow never auto-imports")
 })
