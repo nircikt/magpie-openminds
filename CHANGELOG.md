@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+### 修复（会话锁崩溃回收）
+
+- **宿主在刷新中途被杀不再永久砖化面板**：旧实现用独占 `mkdir` 目录锁，且明确不做 TTL 抢锁——进程在持锁期间崩溃/被杀（热装、宿主重载）会留下孤儿锁目录，之后每次会话刷新都撞 `session_lock_busy` → 面板报「Console session refresh temporarily unavailable」并禁用全部按钮，只能手工 `rmdir` 恢复。
+- 新实现按 **AC3 口径**回收：持锁者立即在锁目录内写 `owner.json {pid,createdAt,id}`；竞争者**仅在拿到正向死亡证据**（`process.kill(pid,0)` 抛 `ESRCH`）时才判陈旧，活 PID 永不抛 ESRCH，故活锁永不被抢；PID 复用只会把死锁误判成活（fail-safe 继续等待），不会把活锁误判成死。`owner.json` 缺失/损坏（mkdir→写文件之间崩溃的毫秒窗口）无死亡证据，保持等待。
+- 回收用**原子 rename** 把陈旧锁搬走（两个竞争者恰一个成功），搬后复读 `owner.json` 确认仍死才删除；若期间 PID 被复用显得复活，则把锁原样放回（路径已被新主占用则留给操作者，不认领）。释放改为 `rm -r` 以清掉含 `owner.json` 的锁目录。
+- 新增 5 条回归锁：死 PID 回收、活 PID 不抢（即便 mtime 极旧）、缺失/损坏 owner.json fail-safe、双竞争者回收同一死锁串行无残留、owner 戳携带本进程 PID 且被杀持有者可被下一进程回收。主基线 428→433。
+
 ## 0.3.0
 
 ### 变更（精简）

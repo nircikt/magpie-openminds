@@ -4,7 +4,8 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { configDirOf, readAuthStore, accountsOf, loadSession, saveSession, refreshSession, importBrowserSession, importSessionValues, verifySession, sessionSummary, SESSION_FILE, CONSOLE_ORIGIN } from '../src/session.mjs';
 import { snappyUncompress, walEntries, sstableEntries, localStorageKey, readLocalStorageDir } from '../src/leveldb.mjs';
@@ -126,6 +127,77 @@ test('existing locks are never TTL-stolen and abort leaves another owner lock', 
   const controller = new AbortController(); const saving = saveSession(root, a, session(), { signal: controller.signal }); controller.abort();
   await assert.rejects(saving, { name: 'AbortError' });
   assert.equal(await fs.readFile(join(lock, 'owner'), 'utf8'), 'other');
+});
+// ---- crash recovery: positive death evidence + atomic rename (AC3), never TTL ----
+const moduleURL = new URL('../src/session.mjs', import.meta.url).href;
+const lockDir = () => join(root, `${SESSION_FILE}.lock`);
+async function deadPid() {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},30000)']);
+  const pid = child.pid;
+  child.kill();
+  await once(child, 'exit');
+  assert.throws(() => process.kill(pid, 0), e => e.code === 'ESRCH'); // provably dead, not reused
+  return pid;
+}
+async function waitOwner(pid, ms = 4000) {
+  const file = join(lockDir(), 'owner.json');
+  for (let t = 0; t < ms; t += 25) {
+    try { const o = JSON.parse(await fs.readFile(file, 'utf8')); if (o.pid === pid) return o; } catch { /* not yet */ }
+    await new Promise(r => setTimeout(r, 25));
+  }
+  throw new Error('owner.json never appeared');
+}
+test('a lock whose owner PID is provably dead is recovered, not waited on', async () => {
+  const pid = await deadPid();
+  await fs.mkdir(lockDir());
+  await fs.writeFile(join(lockDir(), 'owner.json'), JSON.stringify({ pid, createdAt: 0, id: 'stale' }));
+  await fs.utimes(lockDir(), new Date(0), new Date(0)); // ancient mtime must be irrelevant
+  await saveSession(root, a, session('7', 'fixture-recovered'), { lockTimeoutMs: 5000 });
+  assert.equal((await loadSession(root, a)).token, 'fixture-recovered');
+  const left = await fs.readdir(root);
+  assert.ok(left.every(n => !n.endsWith('.lock') && !n.includes('.stale-')));
+});
+test('a live owner PID is never stolen even with an ancient lock mtime', async () => {
+  await fs.mkdir(lockDir());
+  await fs.writeFile(join(lockDir(), 'owner.json'), JSON.stringify({ pid: process.pid, createdAt: 0, id: 'live' }));
+  await fs.utimes(lockDir(), new Date(0), new Date(0));
+  await assert.rejects(saveSession(root, a, session(), { lockTimeoutMs: 60 }), code('session_lock_busy'));
+  assert.equal(JSON.parse(await fs.readFile(join(lockDir(), 'owner.json'), 'utf8')).pid, process.pid);
+});
+test('missing or corrupt owner.json gives no death evidence and stays fail-safe', async () => {
+  await fs.mkdir(lockDir()); // empty dir: crashed in the mkdir->write window
+  await fs.utimes(lockDir(), new Date(0), new Date(0));
+  await assert.rejects(saveSession(root, a, session(), { lockTimeoutMs: 50 }), code('session_lock_busy'));
+  assert.ok((await fs.readdir(root)).some(n => n.endsWith('.lock')));
+  await fs.writeFile(join(lockDir(), 'owner.json'), '{corrupt');
+  await assert.rejects(saveSession(root, a, session(), { lockTimeoutMs: 50 }), code('session_lock_busy'));
+  assert.equal(await fs.readFile(join(lockDir(), 'owner.json'), 'utf8'), '{corrupt');
+});
+test('two contenders recovering one dead lock serialize without corruption or debris', async () => {
+  const pid = await deadPid();
+  await fs.mkdir(lockDir());
+  await fs.writeFile(join(lockDir(), 'owner.json'), JSON.stringify({ pid, createdAt: 0, id: 'stale' }));
+  await Promise.all([
+    saveSession(root, a, session('7', 'fixture-race-a'), { lockTimeoutMs: 5000 }),
+    saveSession(root, b, session('8', 'fixture-race-b'), { lockTimeoutMs: 5000 }),
+  ]);
+  assert.equal((await loadSession(root, a)).token, 'fixture-race-a');
+  assert.equal((await loadSession(root, b)).token, 'fixture-race-b');
+  assert.ok((await fs.readdir(root)).every(n => !n.endsWith('.lock') && !n.includes('.stale-')));
+});
+test('owner stamp carries our PID; a killed holder is recovered by the next process', async () => {
+  await saveSession(root, a, session()); // refresh needs a persisted ticket
+  const child = spawn(process.execPath, ['--input-type=module', '-e',
+    `import {refreshSession} from ${JSON.stringify(moduleURL)};await refreshSession(${JSON.stringify(root)},${JSON.stringify(a)},{fetch:()=>new Promise(()=>{}),timeoutMs:60000,lockTimeoutMs:60000});`]);
+  let out = ''; child.stdout.on('data', d => { out += d; }); let err = ''; child.stderr.on('data', d => { err += d; });
+  const owner = await waitOwner(child.pid);
+  assert.equal(owner.pid, child.pid);
+  assert.ok(Number.isFinite(owner.createdAt) && typeof owner.id === 'string');
+  child.kill();
+  await once(child, 'exit');
+  await saveSession(root, a, session('7', 'fixture-after-crash'), { lockTimeoutMs: 5000 });
+  assert.equal((await loadSession(root, a)).token, 'fixture-after-crash');
+  assert.ok((await fs.readdir(root)).every(n => !n.endsWith('.lock') && !n.includes('.stale-')));
 });
 test('refresh rotates tickets durably and reuses latest persisted refresh', async () => {
   await saveSession(root, a, session());

@@ -105,6 +105,45 @@ async function delay(ms, signal) {
   try { await raceAbort(new Promise(r => { timer = setTimeout(r, ms); }), signal); }
   finally { clearTimeout(timer); }
 }
+// ---- cross-process lock with crash recovery (AC3: evidence + atomic rename, never TTL) ----
+// The lock is a directory created with exclusive mkdir. The owner immediately writes
+// owner.json {pid,createdAt,id} inside it. A contender only ever declares the lock stale
+// on POSITIVE evidence of death: process.kill(pid,0) raising ESRCH. A live PID never yields
+// ESRCH, so a live owner is never stolen; PID reuse can only make a dead owner look alive
+// (fail-safe: we keep waiting), never make a live owner look dead. Missing/corrupt owner.json
+// gives no death evidence, so we wait (the rare mkdir->write crash window stays operator
+// recovery). Recovery moves the stale lock aside with an atomic rename (exactly one racer
+// wins), re-reads the moved owner to confirm it is still dead, then removes it; if the owner
+// looks alive again (PID reuse in the gap) it puts the lock back when the path is free.
+const LOCK_OWNER_FILE = 'owner.json';
+function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null; // unknown -> wait
+  if (pid === process.pid) return true;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return e?.code === 'ESRCH' ? false : true; } // EPERM/other -> conservatively alive
+}
+async function lockStale(lock) {
+  let owner;
+  try { owner = JSON.parse(await fs.readFile(join(lock, LOCK_OWNER_FILE), 'utf8')); }
+  catch { return false; } // absent/unreadable: no death evidence, wait
+  if (!plain(owner)) return false;
+  return pidAlive(owner.pid) === false;
+}
+async function recoverStaleLock(lock) {
+  const quarantine = `${lock}.stale-${randomUUID()}`;
+  try { await fs.rename(lock, quarantine); }
+  catch { return; } // lost the race or it vanished: retry the acquire loop
+  let owner;
+  try { owner = JSON.parse(await fs.readFile(join(quarantine, LOCK_OWNER_FILE), 'utf8')); }
+  catch { owner = null; }
+  if (plain(owner) && pidAlive(owner.pid) === false) {
+    await fs.rm(quarantine, { recursive: true, force: true }).catch(() => {});
+    return; // confirmed dead: lock path is free, the loop re-acquires
+  }
+  // Owner looks alive again (PID reuse between judgment and rename): restore if the path is
+  // free; if a new owner already took it, leave the quarantine for the operator, claim nothing.
+  try { await fs.rename(quarantine, lock); } catch { /* path taken: do not claim */ }
+}
 async function locked(configDir, options, fn) {
   check(options.signal);
   await fs.mkdir(configDir, { recursive: true, mode: 0o700 });
@@ -116,9 +155,14 @@ async function locked(configDir, options, fn) {
   try {
     for (;;) {
       check(signal);
-      try { await fs.mkdir(lock, { mode: 0o700 }); owned = true; break; }
+      try {
+        await fs.mkdir(lock, { mode: 0o700 }); owned = true;
+        // Best-effort owner stamp; a write failure still leaves us holding the directory.
+        await fs.writeFile(join(lock, LOCK_OWNER_FILE), JSON.stringify({ pid: process.pid, createdAt: Date.now(), id: randomUUID() }), 'utf8').catch(() => {});
+        break;
+      }
       catch (e) { if (e.code !== 'EEXIST') throw fail('session_lock', 'Console session lock acquisition failed'); }
-      // No TTL stealing: a crashed process requires explicit operator recovery.
+      if (await lockStale(lock)) { await recoverStaleLock(lock); continue; }
       await delay(25, signal);
     }
     check(signal);
@@ -127,7 +171,7 @@ async function locked(configDir, options, fn) {
   } catch (e) {
     if (ctrl.signal.aborted && !options.signal?.aborted) throw fail('session_lock_busy', 'Console session store is busy; retry later', { retryable: true });
     throw e;
-  } finally { clearTimeout(timer); if (owned) await fs.rmdir(lock); }
+  } finally { clearTimeout(timer); if (owned) await fs.rm(lock, { recursive: true, force: true }).catch(() => {}); }
 }
 async function permissions(file, options) {
   await fs.chmod(file, 0o600);
