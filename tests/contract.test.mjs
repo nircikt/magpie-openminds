@@ -88,26 +88,46 @@ test("auth.methods 含浏览器导入登录（type=oauth）：authorize 即时�
   assert.match(flow.instructions, /openminds\.one/)
 })
 
-test("oauth callback：导入成功保留 Key 并标 sessionSource=browser；失败回 type=failed 不抛", async () => {
+test("oauth callback：导入成功保留 Key 并带 access/sessionSource=browser；失败回 type=failed 不抛", async () => {
+  const session = { token: "jwt-oauth-test", refresh: "refresh-oauth", expiresAt: 1797354204921, uid: "88", email: "u@example.invalid" }
   const okPlugin = await OpenMindsPlugin({ magpie: { account: () => "openminds" } }, {
     getAuth: async () => ({ type: "api", key: "sk-oauth-test", metadata: { email: "u@example.invalid" } }),
     ui: false,
-    fetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+    importBrowser: async () => session,
   })
-  // 注入一个成功的 import_browser_session（真实浏览器读取在集成测试覆盖；这里只验 callback 装配）
-  okPlugin._internal.tools.import_browser_session.execute = async () => ({ success: true, signedIn: true, expiresAt: 123 })
   const oauth = okPlugin.auth.methods.find((m) => m.type === "oauth")
   const flow = await oauth.authorize()
-  const ok = await flow.callback()
+  const ok = await flow.callback(undefined, {})
   assert.equal(ok.type, "success")
   assert.equal(ok.key, "sk-oauth-test", "聊天 Key 原样保留")
+  assert.equal(ok.access, "jwt-oauth-test", "带回官网会话 access 供宿主保存")
+  assert.equal(ok.refresh, "refresh-oauth")
   assert.equal(ok.metadata.sessionSource, "browser")
   assert.equal(ok.metadata.email, "u@example.invalid", "既有 metadata 不丢")
-  // 失败：import 抛 requiresImport → type=failed，友好指引，不抛裸异常
-  okPlugin._internal.tools.import_browser_session.execute = async () => { throw Object.assign(new Error("expired"), { requiresImport: true }) }
-  const bad = await flow.callback()
+  // 失败：importBrowser 抛 requiresImport → type=failed，友好指引，不抛裸异常
+  const badPlugin = await OpenMindsPlugin({ magpie: { account: () => "openminds" } }, {
+    getAuth: async () => ({ type: "api", key: "sk-oauth-test" }),
+    ui: false,
+    importBrowser: async () => { throw Object.assign(new Error("No matching verified browser session"), { requiresImport: true }) },
+  })
+  const badFlow = await (badPlugin.auth.methods.find((m) => m.type === "oauth")).authorize()
+  const bad = await badFlow.callback(undefined, {})
   assert.equal(bad.type, "failed")
   assert.match(bad.error, /登录 openminds\.one/)
+})
+
+test("oauth callback：宿主新登录作用域无当前账号时退回磁盘账号，仍能导入（不依赖 resolveAccount 成功）", async () => {
+  // 账号桥返回非法 scope → resolveAccount 抛 invalid_account；callback 必须退回磁盘账号继续导入。
+  const plugin = await OpenMindsPlugin({ magpie: { account: () => "bad scope!" } }, {
+    getAuth: async () => null,
+    ui: false,
+    importBrowser: async (account) => ({ token: "jwt-fallback", refresh: "", expiresAt: 1797354204921, uid: "88", email: "u@example.invalid", _account: account }),
+  })
+  const flow = await (plugin.auth.methods.find((m) => m.type === "oauth")).authorize()
+  const r = await flow.callback(undefined, {})
+  assert.equal(r.type, "success", "无当前账号也要能导入，而不是直接 failed")
+  assert.equal(r.access, "jwt-fallback")
+  assert.equal(r.metadata.sessionSource, "browser")
 })
 
 test("provider.models：未登录回退静态；有 key 时读动态目录", async () => {

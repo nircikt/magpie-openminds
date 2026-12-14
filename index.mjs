@@ -23,7 +23,7 @@ import { createRelay } from "./src/relay.mjs"
 import { createCatalogReader } from "./src/catalog.mjs"
 import { readUsage, mapUsage } from "./src/usage.mjs"
 import { errorResponse, parseJsonSafe, numOption } from "./src/errors.mjs"
-import { configDirOf, loadSession } from "./src/session.mjs"
+import { configDirOf, loadSession, readAuthStore, accountsOf, importBrowserSession } from "./src/session.mjs"
 import { createHostAccount, mapConsoleWindows } from "./src/host-account.mjs"
 import { createConsoleClient } from "./src/console-api.mjs"
 import { createConsoleTools } from "./src/console-tools.mjs"
@@ -62,6 +62,10 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
   const resolveAccount = createHostAccount({ input, directory, getAuth: options?.getAuth })
   const consoleClient = createConsoleClient({ fetchImpl, storeDir: directory, timeoutMs: numOption(options?.consoleTimeoutMs, 20_000) || 20_000 })
   const tools = createConsoleTools({ client: consoleClient, input, options: { ...options, storeDir: directory, resolveAccount } })
+  // 浏览器官网会话导入（账号/登录区 oauth 登录选项用）；options.importBrowser 是测试接缝。
+  const importBrowser = typeof options?.importBrowser === "function"
+    ? options.importBrowser
+    : (account, signal) => importBrowserSession(directory, account, { fetch: fetchImpl, signal })
   // The console client's persisted, day-scoped journal owns write deduplication.
   // An extra promise cache here would pin ambiguous results across days and share caller cancellation.
   const claimToday = async (account, signal) => {
@@ -139,25 +143,50 @@ export const OpenMindsPlugin = async (input = {}, options = {}) => {
               url: "https://openminds.one/login",
               method: "auto",
               instructions: "读取本机 Chrome/Edge 中 openminds.one 的现有登录并校验导入；聊天 API Key 不变。请先在浏览器登录官网。",
-              callback: async () => {
+              callback: async (_input, ctx = {}) => {
+                const signal = ctx?.signal ?? AbortSignal.timeout(45_000)
                 try {
                   const getAuth = options?.getAuth
                   const auth = typeof getAuth === "function" ? await Promise.resolve().then(() => getAuth()).catch(() => null) : null
-                  const account = await resolveAccount(undefined, { getAuth, signal: AbortSignal.timeout(45_000) })
-                  const result = await tools.import_browser_session.execute({ account: account.id }, { signal: AbortSignal.timeout(45_000) })
-                  if (!result?.success) return { type: "failed", error: result?.message || "未找到匹配的浏览器官网登录，请先在浏览器登录 openminds.one 再导入" }
+                  // 宿主把 oauth 登录跑在「新登录」作用域里：当前 key 可能为空、账号桥可能指向新槽。
+                  // 因此账号解析必须独立于宿主作用域——先试 resolveAccount，再退回磁盘唯一账号，
+                  // 再退回默认 openminds 槽（与 OmniAI loginFromBrowser 的 getStoredAuth 兜底同思路）。
+                  let account = null
+                  try { account = await resolveAccount(undefined, { getAuth, signal }) } catch { /* 新登录作用域无当前账号 */ }
+                  if (!account) {
+                    const records = accountsOf(await readAuthStore(`${directory}/plugin-auth.json`))
+                    if (records.length === 1) account = records[0]
+                    else if (records.length === 0) account = { id: "openminds" }
+                    else return { type: "failed", error: "检测到多个账号，请先在上方选定一个 API Key 账号，再导入浏览器官网登录" }
+                  }
+                  signal.throwIfAborted?.()
+                  const session = await importBrowser(account, signal)
+                  const baseAuth = account.auth || auth || {}
                   return {
                     type: "success",
-                    key: keyOf(auth) || account.key,
-                    metadata: { ...(auth?.metadata || {}), sessionSource: "browser", sessionImportedAt: new Date().toISOString() },
+                    key: keyOf(baseAuth) || account.key || "",
+                    access: session.token,
+                    refresh: session.refresh || "",
+                    expires: session.expiresAt ?? 0,
+                    accountId: session.email ?? baseAuth.accountId,
+                    ...(session.uid !== undefined ? { uid: session.uid } : {}),
+                    metadata: {
+                      ...(baseAuth.metadata || {}),
+                      ...(session.email ? { email: session.email } : {}),
+                      ...(session.uid !== undefined ? { uid: session.uid } : {}),
+                      sessionSource: "browser",
+                      sessionImportedAt: new Date().toISOString(),
+                    },
                   }
                 } catch (error) {
                   const raw = String(error?.message ?? error ?? "导入失败")
-                  const msg = /account_not_found|account_ambiguous/.test(raw)
-                    ? "请先在上方添加站点 API Key（多账号时选定一个），再导入浏览器官网登录"
-                    : error?.requiresImport
+                  const msg = /account_ambiguous/.test(raw)
+                    ? "检测到多个账号，请先在上方选定一个 API Key 账号，再导入浏览器官网登录"
+                    : error?.requiresImport || /session_required|no matching/i.test(raw)
                       ? "浏览器里没有可用的官网登录，请先在浏览器登录 openminds.one 再导入"
-                      : raw
+                      : /browser_corrupt/i.test(raw)
+                        ? "浏览器存储被占用，请关闭浏览器后重试导入"
+                        : raw
                   return { type: "failed", error: msg.slice(0, 500) }
                 }
               },

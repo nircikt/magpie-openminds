@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4
+
+### 修复（浏览器登录选项在宿主里「没读取到」）
+
+- **oauth 登录回调改为独立于宿主登录作用域**：宿主把 `type:"oauth"` 登录跑在「新登录」作用域（`inScope(provider, key)`），当前 key 可能为空、账号桥可能指向新槽，导致原回调依赖 `resolveAccount` 成功而失败。现回调先试 `resolveAccount`，失败则退回磁盘唯一账号，再退回默认 `openminds` 槽（与 OmniAI `loginFromBrowser` 的 `getStoredAuth` 兜底同思路），多账号才提示先选定。
+- **成功记录带回完整官网会话字段**：`access`/`refresh`/`expires`/`uid`/`accountId`/`metadata`，对齐宿主 `keptAs`/`save` 对 oauth 成功记录的保存语义（宿主源码：`"refresh" in r || "key" in r` 才保留，access 无 refresh 补空串）。聊天 Key 仍原样保留。
+- 直接调 `importBrowserSession` 取完整会话（不再经工具层摘要），新增 `options.importBrowser` 测试接缝；回调 honoring 宿主传入的 `ctx.signal`。
+- 失败指引细分：未登录官网 / 多账号需选定 / 浏览器存储被占用（关闭浏览器重试）。
+- 新增 1 条契约回归（新登录作用域无当前账号时退回磁盘账号仍能导入）；主基线 440→441。
+
 ## 0.3.3
 
 ### 新增（账号/登录区的一键浏览器登录选项）
