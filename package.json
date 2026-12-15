@@ -1,7 +1,7 @@
 {
   "name": "magpie-openminds",
-  "version": "0.3.4",
-  "description": "把 OpenMinds 公益站接入 Magpie：双协议反代、每日补满、升级与 Astra 余额、邀请奖励、福利码兑换及官网会话管理。",
+  "version": "0.3.5",
+  "description": "OpenMinds provider for Magpie: dual-protocol streaming, model and quota lookup, daily refill and benefit-code redemption.",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -33,8 +33,8 @@
     "maxConcurrency": 1,
     "panels": [{ "slot": "provider", "file": "./ui/claim.html", "title": "每日领取与兑换" }],
     "summary": {
-      "zh": "OpenMinds 模型接入，支持每日补满、升级/Astra/邀请奖励查询、福利码兑换及官网会话管理。",
-      "en": "OpenMinds models with daily refill, upgrade/Astra/invitation status, benefit-code redemption and website session management."
+      "zh": "OpenMinds 模型接入，支持双协议流式转发、额度查询、每日补满与福利码兑换。",
+      "en": "OpenMinds models with dual-protocol streaming, quota lookup, daily refill and benefit-code redemption."
     },
     "providers": {
       "openminds": {
