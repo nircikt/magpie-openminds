@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
+import { runInNewContext } from "node:vm"
 import { validateSVGIcon } from "../scripts/svg-check.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
@@ -75,8 +76,9 @@ async function withCopy(fn) {
   }
 }
 function run(dir, script, args = [], extra = {}) {
+  const timeout = script === "scripts/gate-tests.mjs" && process.platform === "win32" ? 180000 : 30000
   const result = spawnSync(process.execPath, [script, ...args], {
-    cwd: dir, env: cleanEnv(), encoding: "utf8", timeout: 30000,
+    cwd: dir, env: cleanEnv(), encoding: "utf8", timeout,
     maxBuffer: 16 * 1024 * 1024, ...extra,
   })
   assert.ifError(result.error)
@@ -103,6 +105,18 @@ test("required test file deletion must make the real gate fail even if test coun
     console.log(result.output.split(/\r?\n/).filter((line) => /缺少测试文件|ℹ tests|ℹ pass|ℹ fail|测试门禁通过/.test(line)).join("\n"))
     assert.notEqual(result.status, 0, "required-file failure was printed but discarded from final exit code")
   })
+})
+
+test("Windows full-suite fixtures get a longer budget while ordinary checks stay bounded", async () => {
+  const expression = metaSource.match(/^  const timeout = (.+)$/m)?.[1]
+  assert.ok(expression)
+  for (const platform of ["win32", "linux", "darwin"]) {
+    for (const script of ["scripts/gate-tests.mjs", "scripts/check.mjs", "scripts/verify-release.mjs"]) {
+      const budget = runInNewContext(expression, { script, process: { platform } })
+      assert.equal(budget, platform === "win32" && script === "scripts/gate-tests.mjs" ? 180000 : 30000)
+    }
+  }
+  assert.match(metaSource, /encoding: "utf8", timeout,/)
 })
 
 test("the real gate fails when a successful child omits its pass summary", async () => {

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url"
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 // 主工作树基线：稳定树全量实跑后只许涨不许跌。
 // audit2-gates 的隔离副本会排除自身，并按实际元测试数同步扣减此基线。
-const MIN_TESTS = 441
+const MIN_TESTS = 442
 const REQUIRED = [
   "tests/anthropic.test.mjs",
   "tests/audit-fixes.test.mjs",
